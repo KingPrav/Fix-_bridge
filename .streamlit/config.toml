@@ -1,0 +1,11 @@
+# Site-office look: charcoal background, safety orange for actions, hazard yellow for warnings.
+[theme]
+base = "dark"
+primaryColor = "#FF8C1A"
+backgroundColor = "#15181C"
+secondaryBackgroundColor = "#22272E"
+textColor = "#E6E3DC"
+font = "sans serif"
+
+[browser]
+gatherUsageStats = false

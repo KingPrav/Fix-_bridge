@@ -5,21 +5,25 @@ Writes only drafts.status / drafts.content_json (on edit) and audit_log (insert 
 """
 from __future__ import annotations
 
+import html
 import json
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import altair as alt
 import pandas as pd
 import pypdfium2 as pdfium
 import streamlit as st
 
 from agent.common import db
 from agent.actions import crews as crewlib
+from agent.app import ui
 from agent.common.codes import RATING_ITEMS
 
 st.set_page_config(page_title="Bridge inspection review", layout="wide")
+ui.setup()
 
 ROLES = ["DBIE", "Assistant DBIE", "District Bridge Engineer", "District Highway Director"]
 SCOPE = ("I reviewed the agent's findings and the source report per MassDOT BIH 4.10. "
@@ -30,7 +34,8 @@ TYPE_LABEL = {
     "post_flood_inspection": "Post-flood inspection request", "town_letter": "Letter to town",
     "small_bridge_program": "Small Bridge Program eligibility",
 }
-SEV_ICON = {"critical": ":red[critical]", "high": ":orange[high]", "medium": ":blue[medium]"}
+DRAFT_ICON = {"draft": ":material/pending_actions:", "approved": ":material/task_alt:", "signed": ":material/verified:",
+              "rejected": ":material/block:"}
 
 
 def con():
@@ -79,11 +84,12 @@ def crew_panel(c, d, content):
             st.warning(o.get("note", "No crew available."))
             continue
         bl = o.get("backlog") or {}
-        st.markdown(f"**{o['crew']}** · earliest start {o['earliest_start']} · "
-                    f"{bl.get('queued_orders', '?')} jobs queued ({bl.get('queued_hours', '?')} h, "
-                    f"~{bl.get('weeks_of_work', '?')} weeks) · {bl.get('winter_deferred_orders', 0)} deferred for winter")
-        if o.get("note"):
-            st.caption(o["note"])
+        wk = bl.get("weeks_of_work") or 0
+        col = ui.GREEN if wk < 2 else ui.YELLOW if wk < 5 else ui.RED
+        ui.card(f"{ui.chip(f'{wk:g} weeks of work', col)}<b>{html.escape(o['crew'])}</b> · earliest start {o['earliest_start']} · "
+                f"{bl.get('queued_orders', '?')} jobs queued ({bl.get('queued_hours', '?')} h) · "
+                f"{bl.get('winter_deferred_orders', 0)} put off for winter", col,
+                meta=html.escape(o.get("note") or ""))
     bump = content.get("bump_impact")
     if bump:
         st.warning(bump["summary"])
@@ -96,7 +102,7 @@ def crew_panel(c, d, content):
 
 
 # ---------------- sidebar: identity ----------------
-st.sidebar.title("Bridge inspection review")
+st.sidebar.markdown("## :orange[Bridge] inspection review")
 name = st.sidebar.text_input("Your name", value=st.session_state.get("name", ""), placeholder="e.g. J. Rivera")
 role = st.sidebar.selectbox("Role", ROLES)
 st.session_state["name"] = name
@@ -110,6 +116,7 @@ c = con()
 if not c.execute("SELECT COUNT(*) FROM priorities").fetchone()[0]:
     st.error("No data yet. Run `python run_pipeline.py` first.")
     st.stop()
+ui.hazard()
 
 
 # ---------------- queue ----------------
@@ -119,6 +126,7 @@ if page == "Queue":
         SELECT p.rank, p.bridge_key, b.TOWN AS town, trim(b.FACILITY_CARRIED_007) AS carries,
                trim(b.FEATURES_DESC_006A) AS crosses, p.score,
                (SELECT COUNT(*) FROM flags f WHERE f.bridge_key=p.bridge_key AND f.severity='critical' AND f.status='open') AS critical_flags,
+               (SELECT COUNT(*) FROM flags f WHERE f.bridge_key=p.bridge_key AND f.severity='high' AND f.status='open') AS high_flags,
                (SELECT COUNT(*) FROM flags f WHERE f.bridge_key=p.bridge_key AND f.status='open') AS all_flags,
                (SELECT COUNT(*) FROM drafts d WHERE d.bridge_key=p.bridge_key AND d.status='draft' AND d.approval_level!='none') AS awaiting_signature,
                p.reasons_json
@@ -126,13 +134,27 @@ if page == "Queue":
         ORDER BY p.rank""")
     df["top reason"] = df.reasons_json.map(lambda s: json.loads(s)[0]["why"] if json.loads(s) else "")
     only = st.toggle("Only bridges with open flags", value=True)
+    df["risk"] = ["CRITICAL" if r.critical_flags else "HIGH" if r.high_flags else "WATCH" if r.all_flags else "OK"
+                  for r in df.itertuples()]
     view = df[df.all_flags > 0] if only else df
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Bridges with critical flags", int((df.critical_flags > 0).sum()))
-    c2.metric("Drafts awaiting a human", int(df.awaiting_signature.sum()))
-    c3.metric("Bridges ranked", len(df))
-    st.dataframe(view.drop(columns=["reasons_json"]), hide_index=True, width="stretch",
-                 column_config={"score": st.column_config.NumberColumn(format="%.0f")})
+    ui.kpis([("Bridges with critical flags", int((df.critical_flags > 0).sum()), ui.RED),
+             ("Bridges with high flags", int(((df.critical_flags == 0) & (df.high_flags > 0)).sum()), ui.ORANGE),
+             ("Drafts awaiting a person", int(df.awaiting_signature.sum()), ui.YELLOW),
+             ("Bridges ranked", len(df), ui.GREEN)])
+    st.write("")
+    ui.legend([("Critical: act now", ui.RED), ("High: this cycle", ui.ORANGE), ("Watch", ui.YELLOW), ("No open flags", ui.GREEN)])
+    risk_color = {"CRITICAL": ui.RED, "HIGH": ui.ORANGE, "WATCH": ui.YELLOW, "OK": ui.GREEN}
+    cols = ["rank", "risk", "bridge_key", "town", "carries", "crosses", "score", "critical_flags", "high_flags",
+            "all_flags", "awaiting_signature", "top reason"]
+    styled = (view[cols].style
+              .map(lambda v: ui.cell(risk_color[v]), subset=["risk"])
+              .map(lambda v: ui.cell(ui.RED) if v else "", subset=["critical_flags"])
+              .map(lambda v: ui.cell(ui.ORANGE) if v else "", subset=["high_flags"]))
+    st.dataframe(styled, hide_index=True, width="stretch", height=520,
+                 column_config={"score": st.column_config.ProgressColumn("score", format="%.0f", min_value=0,
+                                                                         max_value=float(df.score.max())),
+                                "bridge_key": "bridge", "critical_flags": "critical", "high_flags": "high",
+                                "all_flags": "all flags", "awaiting_signature": "to sign"})
     pick = st.selectbox("Open a bridge", view.bridge_key, format_func=lambda k: f"{k} - {df.set_index('bridge_key').town[k]}")
     if st.button("Open"):
         st.session_state["bridge"] = pick
@@ -148,6 +170,14 @@ elif page == "Bridge":
     b = c.execute("SELECT * FROM src.derived_bridges WHERE substr(STRUCTURE_NUMBER_008,1,9)=?", (key,)).fetchone()
     pr = c.execute("SELECT * FROM priorities WHERE bridge_key=?", (key,)).fetchone()
     st.header(f"{b['TOWN']}: {' '.join(b['FACILITY_CARRIED_007'].split())} over {' '.join(b['FEATURES_DESC_006A'].split())}")
+    sev = [r[0] for r in c.execute("SELECT severity FROM flags WHERE bridge_key=? AND status='open'", (key,))]
+    worst = next((s_ for s_ in ("critical", "high", "medium") if s_ in sev), "ok")
+    st.markdown(ui.chip({"critical": "Critical", "high": "High", "medium": "Watch", "ok": "No open flags"}[worst],
+                        ui.SEVERITY[worst])
+                + ui.chip(f"{sev.count('critical')} critical", ui.RED) * bool(sev.count("critical"))
+                + ui.chip(f"{sev.count('high')} high", ui.ORANGE) * bool(sev.count("high"))
+                + ui.chip(f"{sev.count('medium')} watch", ui.YELLOW) * bool(sev.count("medium")),
+                unsafe_allow_html=True)
     m = st.columns(6)
     m[0].metric("Risk rank", f"#{pr['rank']}")
     m[1].metric("Score", f"{pr['score']:.0f}")
@@ -165,8 +195,9 @@ elif page == "Bridge":
     flags = q("SELECT * FROM flags WHERE bridge_key=? ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 ELSE 2 END", key)
     st.subheader(f"Flags ({len(flags)})")
     for _, f in flags.iterrows():
-        st.markdown(f"{SEV_ICON.get(f.severity, f.severity)} **{f.rule_id}** · {f.message}  \n"
-                    f"<small>Rule: {f.rule_cite} · report {f.report_id}</small>", unsafe_allow_html=True)
+        col = ui.SEVERITY.get(f.severity, ui.GREY)
+        ui.card(ui.chip(f.severity, col) + f"<b>{f.rule_id}</b> &nbsp;{html.escape(f.message)}", col,
+                meta=f"{html.escape(f.rule_cite)} · {html.escape(f.report_id)}")
 
     if not reps.empty:
         st.subheader("Ratings: report vs inventory")
@@ -209,7 +240,8 @@ elif page == "Bridge":
     for d in drafts:
         content = json.loads(d["content_json"])
         title = f"{TYPE_LABEL.get(d['type'], d['type'])} · {d['status'].upper()} · needs {d['required_role']} ({d['approval_level'].replace('_', ' ')})"
-        with st.expander(title, expanded=d["status"] == "draft" and d["type"] in ("critical_deficiency_form", "work_order")):
+        with st.expander(title, icon=DRAFT_ICON.get(d["status"]),
+                         expanded=d["status"] == "draft" and d["type"] in ("critical_deficiency_form", "work_order")):
             st.write(content.get("summary"))
             if d["type"] == "work_order":
                 crew_panel(c, d, content)
@@ -289,34 +321,104 @@ elif page == "Overdue critical":
                      "reported": j["reported_on"], "follow-up due": j["follow_up_due"], "days overdue": j["overdue_days"],
                      "form status": d["status"]})
     df = pd.DataFrame(rows).sort_values("days overdue", ascending=False)
-    st.metric("Open critical findings without a signed form", int((df["form status"] == "draft").sum()))
-    st.dataframe(df, hide_index=True, width="stretch")
+    open_ = df[df["form status"] == "draft"]
+    ui.kpis([("Critical findings without a signed form", len(open_), ui.RED),
+             ("Bridges affected", open_.bridge.nunique(), ui.ORANGE),
+             ("Worst: days overdue", int(open_["days overdue"].max()) if len(open_) else 0, ui.RED),
+             ("Forms signed", int((df["form status"] != "draft").sum()), ui.BLUE)])
+    st.write("")
+    ui.legend([("Over a year late", ui.RED), ("Over 90 days", ui.ORANGE), ("Late", ui.YELLOW), ("Form signed", ui.BLUE)])
+    late = lambda v: ui.cell(ui.RED if v > 365 else ui.ORANGE if v > 90 else ui.YELLOW) if v and v > 0 else ""
+    df = df[["bridge", "town", "days overdue", "form status", "follow-up due", "reported", "finding"]]
+    st.dataframe(df.style.map(late, subset=["days overdue"])
+                 .map(lambda v: ui.cell(ui.BLUE) if v != "draft" else ui.cell(ui.YELLOW), subset=["form status"]),
+                 hide_index=True, width="stretch",
+                 column_config={"finding": st.column_config.TextColumn(width="large")})
 
 # ---------------- crews ----------------
 elif page == "Crews":
-    st.header("Crew workload")
-    st.caption("From the simulated crew calendar and work orders, plus work orders created here. "
-               "In-house crews cannot do structural steel, bearings or scour; no in-house deck or joint work Dec 1 to Mar 31.")
-    crews = [r[0] for r in c.execute("SELECT CREW FROM src.simulated_crews_calendar ORDER BY CREW")]
-    rows = []
-    for cr in crews:
-        b = crewlib.backlog(c, cr)
-        cal = c.execute("SELECT * FROM src.simulated_crews_calendar WHERE CREW=?", (cr,)).fetchone()
-        rows.append({"crew": cr, "district": cal["DISTRICT"], "can do": cal["CAN_DO"], "per week (h)": b["hours_per_week"],
-                     "booked through": b["booked_through"], "queued jobs": b["queued_orders"],
-                     "queued hours": b["queued_hours"], "weeks of work": b["weeks_of_work"],
-                     "winter deferred": b["winter_deferred_orders"], "new from this app": b["new_assignments"]})
-    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
-    st.subheader("Work orders created here")
+    st.header("Crew availability")
+    st.caption("Pick the work and the job size. The board shows who can take it, week by week. "
+               "Simulated crew calendar and work orders, plus work orders created in this app.")
+    f1, f2, f3, f4 = st.columns([2.2, 1.3, 1, 1.3])
+    need = f1.selectbox("Work needed", list(crewlib.NEEDS))
+    district = f2.selectbox("District", ["All districts", "District 1", "District 6"])
+    job = f3.number_input("Job size (hours)", min_value=4, max_value=400, value=40, step=4)
+    weeks = f4.slider("Weeks ahead", 8, 26, 16)
+    rows = pd.DataFrame(crewlib.availability(c, weeks, need))
+    if district != "All districts":
+        rows = rows[rows.district == district]
+    rows["wk"] = pd.to_datetime(rows.week).dt.strftime("%b %d")
+    STATE_COLORS = {crewlib.OPEN: ui.GREEN, crewlib.QUEUE: ui.YELLOW, crewlib.ASSIGNED: ui.BLUE,
+                    crewlib.BOOKED: ui.RED, crewlib.WINTER: "#5B6B7F", crewlib.CANT: "#2E333A"}
+
+    # best fit: earliest continuous slot for the job, per crew
+    fits = []
+    for crew in rows.crew.unique():
+        cr = rows[rows.crew == crew]
+        if (cr.state == crewlib.CANT).all():
+            fits.append((crew, None, "Can't do this work", "#2E333A", 999))
+            continue
+        slot = crewlib.earliest_slot(cr.to_dict("records"), crew, job)
+        if not slot:
+            fits.append((crew, None, f"No slot in {weeks} weeks", ui.RED, 998))
+            continue
+        wait = (pd.Timestamp(slot[0]) - pd.Timestamp(db.TODAY)).days // 7
+        color = ui.GREEN if wait <= 2 else ui.YELLOW if wait <= 6 else ui.ORANGE
+        fits.append((crew, slot, f"Start {pd.Timestamp(slot[0]):%b %d} · done {pd.Timestamp(slot[1]) + pd.Timedelta(days=4):%b %d}",
+                     color, wait))
+    fits.sort(key=lambda x: x[4])
+    st.subheader(f"Who can take a {job} h job")
+    cols = st.columns(min(4, len(fits)) or 1)
+    for i, (crew, slot, text, color, _) in enumerate(fits):
+        with cols[i % len(cols)]:
+            per = rows[rows.crew == crew].iloc[0]
+            ui.card(f"<b>{crew}</b><br>{html.escape(text)}", color,
+                    meta=f"{per.per_week:g} h/wk · booked to {pd.Timestamp(per.booked_through):%b %d}")
+
+    st.subheader("Week by week")
+    ui.legend([(k, v) for k, v in STATE_COLORS.items()])
+    pick = alt.selection_point(fields=["crew"], name="pick")
+    base = alt.Chart(rows).encode(
+        x=alt.X("wk:O", title=None, sort=list(dict.fromkeys(rows.wk)),
+                axis=alt.Axis(labelAngle=0, labelColor="#A9ADB4", domain=False, ticks=False)),
+        y=alt.Y("crew:N", title=None, axis=alt.Axis(labelColor="#E6E3DC", labelFontSize=13, domain=False, ticks=False)))
+    cells = base.mark_rect(cornerRadius=3, stroke="#15181C", strokeWidth=3).encode(
+        color=alt.Color("state:N", legend=None, scale=alt.Scale(domain=list(STATE_COLORS), range=list(STATE_COLORS.values()))),
+        opacity=alt.condition(pick, alt.value(1), alt.value(0.35)),
+        tooltip=[alt.Tooltip("crew:N"), alt.Tooltip("wk:N", title="week of"), alt.Tooltip("state:N"),
+                 alt.Tooltip("used_h:Q", title="hours used"), alt.Tooltip("free_h:Q", title="hours free"),
+                 alt.Tooltip("booked_through:N", title="booked through")]).add_params(pick)
+    labels = base.mark_text(fontSize=11, fontWeight=600, color="#15181C").encode(
+        text=alt.condition("datum.free_h > 0", alt.Text("free_h:Q", format=".0f"), alt.value("")))
+    chart = (cells + labels).properties(height=46 * rows.crew.nunique() + 30).configure_view(strokeWidth=0)\
+        .configure(background="transparent")
+    event = st.altair_chart(chart, on_select="rerun", key="board", width="stretch")
+    st.caption("Numbers are free hours that week. Hover a cell for detail; click a crew to see its queue.")
+
+    chosen = [p_["crew"] for p_ in (event.selection.get("pick") or [])] if event else []
+    crew = chosen[0] if chosen else fits[0][0]
+    st.subheader(f"{crew}: queue")
+    b = crewlib.backlog(c, crew)
+    cal = c.execute("SELECT * FROM src.simulated_crews_calendar WHERE CREW=?", (crew,)).fetchone()
+    load = b["weeks_of_work"] or 0
+    ui.kpis([("Queued jobs", b["queued_orders"], ui.YELLOW), ("Queued hours", b["queued_hours"], ui.YELLOW),
+             ("Weeks of work", load, ui.GREEN if load < 2 else ui.YELLOW if load < 5 else ui.RED),
+             ("Put off for winter", b["winter_deferred_orders"], "#5B6B7F")])
+    st.caption(f"Can do: {cal['CAN_DO']}. Cannot do: {cal['CANNOT_DO']}. Winter: {cal['WINTER_RESTRICTION']}.")
+    qdf = pd.DataFrame(b["queue"])
+    if not qdf.empty:
+        cat = {"Emergency": ui.RED, "Repair": ui.ORANGE, "Preventive": ui.GREEN, "Routine": ui.GREEN}
+        st.dataframe(qdf.style.map(lambda v: ui.cell(cat.get(v, ui.GREY)), subset=["CATEGORY"]),
+                     hide_index=True, width="stretch")
     a = q("SELECT assignment_id, bridge_key, crew, priority, work_type, est_hours, planned_start, planned_end, "
-          "created_by, created_role, created_at, description FROM assignments ORDER BY created_at DESC")
+          "created_by, created_at, description FROM assignments ORDER BY created_at DESC")
+    st.subheader("Work orders created in this app")
     if a.empty:
-        st.caption("None yet. Approve or sign a work-order draft and pick a crew.")
+        st.caption("None yet. Sign a work-order draft and pick a crew.")
     else:
-        st.dataframe(a, hide_index=True, width="stretch")
-    st.subheader("Queue for one crew")
-    pick = st.selectbox("Crew", crews)
-    st.dataframe(pd.DataFrame(crewlib.backlog(c, pick)["queue"]), hide_index=True, width="stretch")
+        st.dataframe(a.style.map(lambda v: ui.cell(ui.RED if v == "Emergency" else ui.ORANGE), subset=["priority"]),
+                     hide_index=True, width="stretch")
 
 # ---------------- ask grok ----------------
 elif page == "Ask Grok":

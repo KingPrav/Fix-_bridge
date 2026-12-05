@@ -122,3 +122,86 @@ def assign(con, draft_id: str, content: dict, crew: str, actor: str, role: str):
     db.audit(con, actor, role, "assigned_crew", aid, content={"draft_id": draft_id, "crew": crew, "start": start, "end": end},
              detail={"draft_id": draft_id})
     return aid, start, end
+
+
+# ---------------- availability board ----------------
+# What the engineer needs done -> which crews may do it (from the calendar's CAN_DO / CANNOT_DO) and whether
+# the in-house winter rule applies (no deck concrete or joint work Dec 1 - Mar 31).
+NEEDS = {
+    "Any work": {"contract_only": False, "winter": False},
+    "Deck or joint repair": {"contract_only": False, "winter": True},
+    "Railing, signs, drains, debris": {"contract_only": False, "winter": False},
+    "Structural steel or bearing replacement": {"contract_only": True, "winter": False},
+    "Scour countermeasures": {"contract_only": True, "winter": False},
+    "Emergency shoring": {"contract_only": True, "winter": False},
+}
+# Week states, in board order.
+BOOKED, QUEUE, ASSIGNED, OPEN, WINTER, CANT = ("Booked", "Queued work", "Assigned here", "Open",
+                                               "Winter: not allowed", "Can't do this work")
+
+
+def _winter(d: date) -> bool:
+    return d.month in (12, 1, 2, 3)
+
+
+def availability(con, weeks: int = 16, need: str = "Any work", start: date | None = None):
+    """One row per crew per week: state, hours used, hours free.
+
+    Booked = the calendar says the crew is committed until BOOKED_THROUGH.
+    Queued work = open and scheduled work orders, worked in order after that.
+    Assigned here = work orders created in this app, on their planned dates.
+    """
+    rule = NEEDS[need]
+    start = start or db.TODAY
+    monday = start - timedelta(days=start.weekday())
+    rows = []
+    for cal in con.execute("SELECT * FROM src.simulated_crews_calendar ORDER BY CREW"):
+        crew = cal["CREW"]
+        contract = "CONTRACTOR" in crew
+        per_week = float(cal["HOURS_PER_WEEK_AVAILABLE"])
+        booked = date.fromisoformat(cal["BOOKED_THROUGH"])
+        b = backlog(con, crew)
+        left = sum(float(q["EST_HOURS"] or 0) for q in b["queue"])
+        assigned = [dict(a) for a in con.execute(
+            "SELECT * FROM assignments WHERE crew=? AND status='assigned'", (crew,))]
+        for w in range(weeks):
+            ws = monday + timedelta(weeks=w)
+            used, label = 0.0, OPEN
+            here = sum((a["est_hours"] or 0) for a in assigned
+                       if a["planned_start"] and date.fromisoformat(a["planned_start"]) <= ws + timedelta(days=6)
+                       and date.fromisoformat(a["planned_end"] or a["planned_start"]) >= ws)
+            if rule["contract_only"] and not contract:
+                label = CANT
+            elif ws + timedelta(days=4) <= booked:
+                # a job assigned here into a booked week means booked work was bumped for it
+                label, used = (ASSIGNED if here else BOOKED), per_week
+            else:
+                if left > 0:
+                    used = min(left, per_week)
+                    left -= used
+                    label = QUEUE
+                if here:
+                    used = min(per_week, used + here)
+                    label = ASSIGNED
+                if label == OPEN and rule["winter"] and not contract and _winter(ws):
+                    label = WINTER
+            blocked = label in (BOOKED, CANT, WINTER) or (rule["winter"] and not contract and _winter(ws))
+            rows.append({"crew": crew, "district": cal["DISTRICT"].split(" (")[0], "contract": contract,
+                         "week": ws.isoformat(), "state": label, "used_h": round(used, 1),
+                         "free_h": 0.0 if blocked else round(per_week - used, 1),
+                         "per_week": per_week, "booked_through": cal["BOOKED_THROUGH"]})
+    return rows
+
+
+def earliest_slot(rows, crew: str, hours: float):
+    """First week from which the crew's free hours add up to the job. Returns (start_week, end_week) or None."""
+    acc, first = 0.0, None
+    for r in (r for r in rows if r["crew"] == crew):
+        if r["free_h"] <= 0:
+            acc, first = 0.0, None  # must be continuous
+            continue
+        first = first or r["week"]
+        acc += r["free_h"]
+        if acc >= hours:
+            return first, r["week"]
+    return None
