@@ -27,7 +27,7 @@ def rule(fn):
 
 def current_reports(con):
     return con.execute(
-        "SELECT * FROM reports WHERE is_prior=0 AND extract_method='regex' ORDER BY bridge_key, insp_date").fetchall()
+        f"SELECT * FROM reports WHERE is_prior=0 AND {db.CURRENT_SQL} AND insp_date IS NOT NULL ORDER BY bridge_key, insp_date").fetchall()
 
 
 def nbi(con, key):
@@ -47,6 +47,9 @@ def label(rep):
 
 
 def flag(rule_id, cite, rep, message, severity, evidence, finding=None):
+    if rep["extract_method"] == "grok_text":
+        message += " [Real town report read by Grok: check the source page before acting.]"
+        evidence = {**evidence, "unverified_extraction": True}
     return dict(rule_id=rule_id, rule_cite=cite, bridge_key=rep["bridge_key"], report_id=rep["report_id"],
                 finding_id=finding["finding_id"] if finding else None, message=message, severity=severity,
                 evidence_json=json.dumps(evidence, default=str))
@@ -136,7 +139,7 @@ def r3_rating_drop(con):
     """BIH 4.5.10: a drop to 4, or from 4 to 3, on items 58/59/60/62 must be reported to the DBIE."""
     for rep in current_reports(con):
         prior = con.execute(
-            "SELECT report_id, insp_date FROM reports WHERE bridge_key=? AND insp_date<? AND extract_method='regex' "
+            f"SELECT report_id, insp_date FROM reports WHERE bridge_key=? AND insp_date<? AND {db.CURRENT_SQL} "
             "ORDER BY insp_date DESC LIMIT 1", (rep["bridge_key"], rep["insp_date"])).fetchone()
         base_label = f"previous report {prior['insp_date']}" if prior else "inventory"
         before = {k: v["rating"] for k, v in ratings(con, prior["report_id"]).items()} if prior else \
@@ -258,7 +261,8 @@ def run(verbose=True):
 
 def acceptance(con, verbose=True):
     q = lambda s, *a: con.execute(s, a).fetchall()
-    r1 = q("SELECT f.severity_raw, f.urgency_raw FROM flags g JOIN findings f USING(finding_id) WHERE rule_id='R1'")
+    r1 = q("SELECT f.severity_raw, f.urgency_raw FROM flags g JOIN findings f USING(finding_id) JOIN reports r "
+           "ON r.report_id=f.report_id WHERE rule_id='R1' AND r.extract_method='regex'")
     assert sorted(map(tuple, r1)) == [("Critical", "ASAP"), ("Critical", "ASAP"), ("Minor", "Immediate")], f"R1: {r1}"
     r2 = {(r["report_id"].split("_")[0], json.loads(r["evidence_json"])["item"]) for r in q("SELECT * FROM flags WHERE rule_id='R2'")}
     want = {("A-13-001", "60"), ("A-13-001", "61"), ("B-16-117", "60"), ("W-09-009", "62")}

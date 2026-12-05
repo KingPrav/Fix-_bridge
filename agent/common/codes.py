@@ -39,3 +39,17 @@ def deficiency_code(severity_raw, element, description):
         if element in HAZARD_ELEMENTS or any(w in text for w in HAZARD_WORDS):
             code = "C-H"
     return code
+
+
+FEATURE_PREFIXES = ("WATER ", "HWY ", "RR ", "COMB ", "TR ", "BIKE ", "PED ")
+
+
+def bridge_name(b) -> str:
+    """Readable 'road over feature' from NBI items 7 and 6A (drops coding prefixes like WATER/HWY)."""
+    def clean(t):
+        t = " ".join((t or "").split())
+        for p in FEATURE_PREFIXES:
+            if t.startswith(p):
+                t = t[len(p):]
+        return t.title()
+    return f"{clean(b['FACILITY_CARRIED_007'])} over {clean(b['FEATURES_DESC_006A'])}"

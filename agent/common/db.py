@@ -15,6 +15,8 @@ AGENT_DB = Path(os.environ.get("AGENT_DB", ROOT / "agent.db"))
 SCHEMA = Path(__file__).with_name("schema.sql")
 
 # "Today" for deadline math. Override with AGENT_TODAY=YYYY-MM-DD for demos.
+# Reports the rules treat as current findings: regex-parsed simulated reports and Grok-read real town reports.
+CURRENT_SQL = "extract_method IN ('regex', 'grok_text')"
 TODAY = date.fromisoformat(os.environ["AGENT_TODAY"]) if os.environ.get("AGENT_TODAY") else date.today()
 
 

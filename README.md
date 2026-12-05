@@ -12,10 +12,14 @@ Engineers get more inspection reports than they have time to read, so serious pr
 |---|---|---|
 | 1. Read text reports (deterministic, no LLM) | `agent/ingest/parse_text.py` | `reports`, `findings` with page citations |
 | 2. Read scanned reports with Grok vision | `agent/ingest/extract_scans.py` | same tables, plus accuracy vs the text twin |
+| 2b. Read real town reports with Grok (all rows marked for human check) | `agent/ingest/extract_public.py` | same tables, `source_label=PUBLIC` |
 | 3. Rule checks, each citing its rule | `agent/rules/checks.py` | `flags` |
 | 4. Risk ranking with reasons | `agent/rules/rank.py` | `priorities` |
 | 5. Draft actions (never sent) | `agent/actions/drafts.py` | `drafts` |
 | 6. Engineer review and signature | `agent/app/app.py` | `drafts.status`, `audit_log` |
+| 7. Crew workload: job hours, backlog, what a critical job bumps | `agent/actions/crews.py` | `assignments` (on approval) |
+| 8. Ask Grok about the queue (read-only lookups) | `agent/app/chat.py` | `audit_log` |
+| 9. PDF of any approved or signed draft, with hash | `agent/actions/export.py` | download |
 
 Rules:
 
@@ -30,6 +34,8 @@ Rules:
 
 Drafts: work orders (crew from the crews calendar, winter restriction, costs from real MassDOT bid prices), Critical Deficiency forms, Item 113 re-evaluation requests, inventory corrections, post-flood inspection requests, letters to towns, Small Bridge Program eligibility.
 
+Crews: each work-order draft shows typical job hours (from closed work orders), each crew's queue and booked-through date, and for critical work which routine jobs would slip. The engineer picks the crew; approving creates a new work order in `assignments`. The agent never schedules on its own.
+
 Human sign-off follows MassDOT BIH 4.10: drafts are routed to the role that must sign; reports with any rating of 5 or below need the DBIE personally. Every signature stores a SHA-256 hash of the exact content; the audit log is append-only (enforced by database triggers).
 
 ## Run it
@@ -42,7 +48,7 @@ pip install -r requirements.txt
 Put the hackathon data in `data/bridges/` (from https://github.com/Enlaye/Grokathon, folder `data/bridges`), or set `BRIDGES_DATA_DIR`.
 
 ```bash
-cp .env.example .env        # add XAI_API_KEY and GROK_VISION_MODEL to enable scanned reports
+cp .env.example .env        # add XAI_API_KEY, GROK_VISION_MODEL and GROK_TEXT_MODEL to enable the Grok parts
 python run_pipeline.py      # builds agent.db and runs every acceptance check
 streamlit run agent/app/app.py
 ```
@@ -55,4 +61,6 @@ Each stage also runs on its own, e.g. `python -m agent.rules.checks`.
 - No value is invented: anything unreadable is stored as empty and marked for human review.
 - Inconsistent codes in reports are stored as written so the rules can flag them.
 - Costs only come from real bid items; otherwise the draft says "needs estimator".
+- Grok-read real reports must quote the text they came from; quotes not found in the PDF get low confidence, and every row needs a human check.
+- The chat can only read. It cannot sign, approve, edit or assign.
 - The agent never sends, signs or changes official records. Only people do, and every action is logged.

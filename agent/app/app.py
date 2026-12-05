@@ -16,6 +16,7 @@ import pypdfium2 as pdfium
 import streamlit as st
 
 from agent.common import db
+from agent.actions import crews as crewlib
 from agent.common.codes import RATING_ITEMS
 
 st.set_page_config(page_title="Bridge inspection review", layout="wide")
@@ -48,7 +49,7 @@ def page_image(file_path: str, page: int):
 
 
 def lowest_current_rating(c, key):
-    rep = c.execute("SELECT report_id FROM reports WHERE bridge_key=? AND is_prior=0 AND extract_method='regex' "
+    rep = c.execute(f"SELECT report_id FROM reports WHERE bridge_key=? AND is_prior=0 AND {db.CURRENT_SQL} "
                     "ORDER BY insp_date DESC LIMIT 1", (key,)).fetchone()
     vals = [r[0] for r in c.execute("SELECT rating FROM findings WHERE report_id=? AND kind='rating'", (rep[0],))] if rep else []
     nums = [db.rating_int(v) for v in vals if db.rating_int(v) is not None]
@@ -68,13 +69,39 @@ def can_sign(c, draft, role):
     return False, None, f"This draft needs the {req}."
 
 
+def crew_panel(c, d, content):
+    """Job size, crew queue and what a critical job pushes back. Information for the engineer's call."""
+    h = content.get("job_hours")
+    if h:
+        st.caption(f"Job size: about **{h['hours']:g} h** ({h['basis']}).")
+    for o in content.get("crew_options", []):
+        if not o.get("crew"):
+            st.warning(o.get("note", "No crew available."))
+            continue
+        bl = o.get("backlog") or {}
+        st.markdown(f"**{o['crew']}** · earliest start {o['earliest_start']} · "
+                    f"{bl.get('queued_orders', '?')} jobs queued ({bl.get('queued_hours', '?')} h, "
+                    f"~{bl.get('weeks_of_work', '?')} weeks) · {bl.get('winter_deferred_orders', 0)} deferred for winter")
+        if o.get("note"):
+            st.caption(o["note"])
+    bump = content.get("bump_impact")
+    if bump:
+        st.warning(bump["summary"])
+        if bump["suggest_deferring"]:
+            st.caption("Routine jobs that could move to make room (oldest first):  \n" + "  \n".join(bump["suggest_deferring"]))
+    a = c.execute("SELECT * FROM assignments WHERE draft_id=?", (d["draft_id"],)).fetchone()
+    if a:
+        st.success(f"Assigned {a['assignment_id']} to {a['crew']}: {a['planned_start']} to {a['planned_end'] or '?'} "
+                   f"by {a['created_by']}.")
+
+
 # ---------------- sidebar: identity ----------------
 st.sidebar.title("Bridge inspection review")
 name = st.sidebar.text_input("Your name", value=st.session_state.get("name", ""), placeholder="e.g. J. Rivera")
 role = st.sidebar.selectbox("Role", ROLES)
 st.session_state["name"] = name
 st.sidebar.caption("Demo identity. Production would use state single sign-on.")
-page = st.sidebar.radio("View", ["Queue", "Bridge", "Overdue critical", "Audit log", "Data quality"])
+page = st.sidebar.radio("View", ["Queue", "Bridge", "Overdue critical", "Crews", "Ask Grok", "Audit log", "Data quality"])
 st.sidebar.divider()
 st.sidebar.caption("Bridge identities and NBI data are real. Inspection findings are SIMULATED hackathon data, "
                    "not real conditions.")
@@ -104,7 +131,7 @@ if page == "Queue":
     c1.metric("Bridges with critical flags", int((df.critical_flags > 0).sum()))
     c2.metric("Drafts awaiting a human", int(df.awaiting_signature.sum()))
     c3.metric("Bridges ranked", len(df))
-    st.dataframe(view.drop(columns=["reasons_json"]), hide_index=True, use_container_width=True,
+    st.dataframe(view.drop(columns=["reasons_json"]), hide_index=True, width="stretch",
                  column_config={"score": st.column_config.NumberColumn(format="%.0f")})
     pick = st.selectbox("Open a bridge", view.bridge_key, format_func=lambda k: f"{k} - {df.set_index('bridge_key').town[k]}")
     if st.button("Open"):
@@ -143,7 +170,7 @@ elif page == "Bridge":
 
     if not reps.empty:
         st.subheader("Ratings: report vs inventory")
-        cur = reps[(reps.is_prior == 0) & (reps.extract_method == "regex")]
+        cur = reps[(reps.is_prior == 0) & reps.extract_method.isin(["regex", "grok_text"])]
         if not cur.empty:
             rid = cur.iloc[0].report_id
             rr = {r["item"]: r["rating"] for r in c.execute("SELECT item, rating FROM findings WHERE report_id=? AND kind='rating'", (rid,))}
@@ -157,11 +184,13 @@ elif page == "Bridge":
         rep = reps.set_index("report_id").loc[rid]
         if rep.source_label == "SIMULATED":
             st.warning("SIMULATED DATA: synthetic inspection report for the hackathon, not a real inspection.")
+        elif rep.extract_method == "grok_text":
+            st.warning("REAL town report, read by Grok. Every row needs a human check against the source page.")
         fnd = q("SELECT finding_id, page, item, element, description, qty, unit, severity_raw AS severity, urgency_raw AS urgency, "
                 "deficiency_code, urgency_code, needs_review FROM findings WHERE report_id=? AND kind='deficiency'", rid)
         left, right = st.columns([3, 2])
         with left:
-            st.dataframe(fnd.drop(columns=["finding_id"]), hide_index=True, use_container_width=True)
+            st.dataframe(fnd.drop(columns=["finding_id"]), hide_index=True, width="stretch")
             if rep.recommendations:
                 st.caption("Report recommendations")
                 st.text(rep.recommendations)
@@ -169,7 +198,7 @@ elif page == "Bridge":
             pages = sorted(set(fnd.page.dropna().astype(int).tolist()) | {1, 2})
             pg = st.selectbox("Source page", pages)
             try:
-                st.image(page_image(rep.file_path, int(pg)), caption=f"{rid}, page {pg}", use_container_width=True)
+                st.image(page_image(rep.file_path, int(pg)), caption=f"{rid}, page {pg}", width="stretch")
             except Exception as e:
                 st.caption(f"Could not render page: {e}")
 
@@ -182,12 +211,18 @@ elif page == "Bridge":
         title = f"{TYPE_LABEL.get(d['type'], d['type'])} · {d['status'].upper()} · needs {d['required_role']} ({d['approval_level'].replace('_', ' ')})"
         with st.expander(title, expanded=d["status"] == "draft" and d["type"] in ("critical_deficiency_form", "work_order")):
             st.write(content.get("summary"))
+            if d["type"] == "work_order":
+                crew_panel(c, d, content)
             st.json(content, expanded=False)
             if d["status"] != "draft":
                 last = c.execute("SELECT * FROM audit_log WHERE object_id=? ORDER BY id DESC LIMIT 1", (d["draft_id"],)).fetchone()
                 if last:
                     st.success(f"{last['action']} by {last['actor']} ({last['role']}) at {last['ts']}. Hash {last['content_hash'][:16]}…"
                                if last["content_hash"] else f"{last['action']} by {last['actor']}")
+                if d["status"] in ("approved", "signed"):
+                    from agent.actions.export import draft_pdf
+                    st.download_button("Download PDF", draft_pdf(c, d["draft_id"]), mime="application/pdf",
+                                       file_name=f"{d['type']}_{d['bridge_key']}.pdf", key=f"pdf-{d['draft_id']}")
                 continue
             if d["approval_level"] == "none":
                 st.caption("Information only. No signature needed.")
@@ -205,6 +240,11 @@ elif page == "Bridge":
             agree = True
             if d["approval_level"] == "formal_signature":
                 agree = st.checkbox(SCOPE, key=f"s-{k}")
+            crew = None
+            opts = [o["crew"] for o in content.get("crew_options", []) if o.get("crew")]
+            if d["type"] == "work_order" and opts:
+                crew = st.selectbox("Assign to crew", opts, key=f"c-{k}",
+                                    help="Approving creates a new work order for this crew.")
             a, e_, r_ = st.columns(3)
             who = f"{name} {sign_as}" if sign_as == "for DBIE" else name
             if a.button("Sign" if d["approval_level"] == "formal_signature" else "Approve", key=f"a-{k}", type="primary"):
@@ -214,6 +254,8 @@ elif page == "Bridge":
                     action = "signed" if d["approval_level"] == "formal_signature" else "approved"
                     db.audit(c, who, role, action, k, content=content, detail={"scope": SCOPE if action == "signed" else None})
                     c.execute("UPDATE drafts SET status=? WHERE draft_id=?", (action, k))
+                    if crew:
+                        crewlib.assign(c, k, content, crew, who, role)
                     c.commit()
                     st.rerun()
             if e_.button("Save edit", key=f"ed-{k}"):
@@ -248,14 +290,72 @@ elif page == "Overdue critical":
                      "form status": d["status"]})
     df = pd.DataFrame(rows).sort_values("days overdue", ascending=False)
     st.metric("Open critical findings without a signed form", int((df["form status"] == "draft").sum()))
-    st.dataframe(df, hide_index=True, use_container_width=True)
+    st.dataframe(df, hide_index=True, width="stretch")
+
+# ---------------- crews ----------------
+elif page == "Crews":
+    st.header("Crew workload")
+    st.caption("From the simulated crew calendar and work orders, plus work orders created here. "
+               "In-house crews cannot do structural steel, bearings or scour; no in-house deck or joint work Dec 1 to Mar 31.")
+    crews = [r[0] for r in c.execute("SELECT CREW FROM src.simulated_crews_calendar ORDER BY CREW")]
+    rows = []
+    for cr in crews:
+        b = crewlib.backlog(c, cr)
+        cal = c.execute("SELECT * FROM src.simulated_crews_calendar WHERE CREW=?", (cr,)).fetchone()
+        rows.append({"crew": cr, "district": cal["DISTRICT"], "can do": cal["CAN_DO"], "per week (h)": b["hours_per_week"],
+                     "booked through": b["booked_through"], "queued jobs": b["queued_orders"],
+                     "queued hours": b["queued_hours"], "weeks of work": b["weeks_of_work"],
+                     "winter deferred": b["winter_deferred_orders"], "new from this app": b["new_assignments"]})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    st.subheader("Work orders created here")
+    a = q("SELECT assignment_id, bridge_key, crew, priority, work_type, est_hours, planned_start, planned_end, "
+          "created_by, created_role, created_at, description FROM assignments ORDER BY created_at DESC")
+    if a.empty:
+        st.caption("None yet. Approve or sign a work-order draft and pick a crew.")
+    else:
+        st.dataframe(a, hide_index=True, width="stretch")
+    st.subheader("Queue for one crew")
+    pick = st.selectbox("Crew", crews)
+    st.dataframe(pd.DataFrame(crewlib.backlog(c, pick)["queue"]), hide_index=True, width="stretch")
+
+# ---------------- ask grok ----------------
+elif page == "Ask Grok":
+    from agent.app import chat
+    from agent.common import grok
+    st.header("Ask about the queue")
+    st.caption("Grok reads the same tables you see, through read-only lookups. It cannot sign, approve or assign. "
+               "Every question and answer goes to the audit log.")
+    if not grok.ready("text"):
+        st.info("Set XAI_API_KEY and GROK_TEXT_MODEL (or GROK_VISION_MODEL) in .env, then restart the app.")
+        st.stop()
+    if not name.strip():
+        st.info("Enter your name in the sidebar first.")
+        st.stop()
+    hist = st.session_state.setdefault("chat", [])
+    for m in hist:
+        with st.chat_message(m["role"]):
+            st.markdown(m["content"])
+    st.caption("Try: Which critical findings are overdue? · Why is Ashfield ranked high? · Which crew can take scour work in District 1?")
+    if prompt := st.chat_input("Ask a question"):
+        with st.chat_message("user"):
+            st.markdown(prompt)
+        with st.chat_message("assistant"):
+            with st.spinner("Looking it up"):
+                try:
+                    answer, trace = chat.ask(c, hist[-8:], prompt, name, role)
+                except Exception as e:
+                    answer, trace = f"Grok call failed: {e}", []
+            st.markdown(answer)
+            if trace:
+                st.caption("Looked up: " + ", ".join(f"{t['tool']}({', '.join(f'{k}={v}' for k, v in t['args'].items())})" for t in trace))
+        hist += [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}]
 
 # ---------------- audit ----------------
 elif page == "Audit log":
     st.header("Audit log (append-only)")
     st.caption("Every agent run, edit, approval, signature and rejection. The database refuses updates and deletes on this table.")
     df = q("SELECT id, ts, actor, role, action, object_id, content_hash, reason, model FROM audit_log ORDER BY id DESC")
-    st.dataframe(df, hide_index=True, use_container_width=True)
+    st.dataframe(df, hide_index=True, width="stretch")
     st.subheader("Verify a signature")
     signed = q("SELECT id, object_id, content_hash FROM audit_log WHERE action IN ('signed','approved') ORDER BY id DESC")
     if signed.empty:
@@ -275,7 +375,7 @@ elif page == "Data quality":
     st.dataframe(q("SELECT extract_method, is_prior, COUNT(*) AS reports, MIN(extract_confidence) AS min_confidence "
                    "FROM reports GROUP BY 1,2"), hide_index=True)
     st.subheader("Findings flagged for human check")
-    st.dataframe(q("SELECT report_id, page, raw_text, confidence FROM findings WHERE needs_review=1"), hide_index=True, use_container_width=True)
+    st.dataframe(q("SELECT report_id, page, raw_text, confidence FROM findings WHERE needs_review=1"), hide_index=True, width="stretch")
     scans = q("SELECT report_id FROM reports WHERE extract_method='grok_vision'")
     if scans.empty:
         st.info("Scanned reports not extracted yet. Set XAI_API_KEY and GROK_VISION_MODEL, then run "

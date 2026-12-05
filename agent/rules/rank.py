@@ -41,7 +41,7 @@ def run(verbose=True):
             if points:
                 reasons.append({"points": round(points, 1), "why": why})
 
-        rep = con.execute("SELECT * FROM reports WHERE bridge_key=? AND is_prior=0 AND extract_method='regex' "
+        rep = con.execute(f"SELECT * FROM reports WHERE bridge_key=? AND is_prior=0 AND {db.CURRENT_SQL} "
                           "ORDER BY insp_date DESC LIMIT 1", (key,)).fetchone()
         inv_low = lowest([b["DECK_COND_058"], b["SUPERSTRUCTURE_COND_059"], b["SUBSTRUCTURE_COND_060"],
                           b["CHANNEL_COND_061"], b["CULVERT_COND_062"]])

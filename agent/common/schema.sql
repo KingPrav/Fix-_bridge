@@ -49,6 +49,14 @@ CREATE TABLE IF NOT EXISTS drafts (
   created_at TEXT
 );
 
+-- New work orders created when an engineer approves a work-order draft and picks a crew (written by the app).
+CREATE TABLE IF NOT EXISTS assignments (
+  assignment_id TEXT PRIMARY KEY, draft_id TEXT, bridge_key TEXT, crew TEXT,
+  work_type TEXT, description TEXT, est_hours REAL,
+  planned_start TEXT, planned_end TEXT, priority TEXT,
+  status TEXT DEFAULT 'assigned', created_by TEXT, created_role TEXT, created_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts TEXT, actor TEXT, role TEXT, action TEXT, object_id TEXT,

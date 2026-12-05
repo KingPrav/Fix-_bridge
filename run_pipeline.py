@@ -22,6 +22,13 @@ if os.environ.get("XAI_API_KEY") and os.environ.get("GROK_VISION_MODEL"):
     extract_scans.run()
 else:
     print("\n== 2. Skipped scanned reports (set XAI_API_KEY and GROK_VISION_MODEL to enable)")
+from agent.common import grok
+if grok.ready("text"):
+    print("\n== 2b. Read real town reports with Grok")
+    from agent.ingest import extract_public
+    extract_public.run()
+else:
+    print("\n== 2b. Skipped real town reports (set XAI_API_KEY and GROK_TEXT_MODEL to enable)")
 print("\n== 3. Rule checks")
 checks.run()
 print("\n== 4. Risk ranking")

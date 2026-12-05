@@ -13,7 +13,8 @@ import sys
 from datetime import date, timedelta
 
 from agent.common import db
-from agent.common.codes import MUNICIPAL_OWNERS, RATING_ITEMS
+from agent.actions import crews as crewlib
+from agent.common.codes import MUNICIPAL_OWNERS, RATING_ITEMS, bridge_name
 
 # Elements an in-house crew can repair (from CAN_DO); everything else, and every Critical finding, goes to the contractor.
 IN_HOUSE_ELEMENTS = {"Wearing surface", "Deck", "Joints", "Railing", "Signs"}
@@ -107,7 +108,7 @@ def crew_plan(con, b, f):
 
 
 def finding(con, fid):
-    return con.execute("SELECT f.*, r.insp_date, r.insp_type, r.town, r.bdept, r.file_path FROM findings f "
+    return con.execute("SELECT f.*, r.insp_date, r.insp_type, r.town, r.bdept, r.file_path, r.source_label FROM findings f "
                        "JOIN reports r USING(report_id) WHERE finding_id=?", (fid,)).fetchone()
 
 
@@ -124,10 +125,10 @@ def build(con):
 
     for key, fls in by_bridge.items():
         b = con.execute("SELECT * FROM src.derived_bridges WHERE substr(STRUCTURE_NUMBER_008,1,9)=?", (key,)).fetchone()
-        name = f"{b['FACILITY_CARRIED_007'].split()[-1] if False else ' '.join(b['FACILITY_CARRIED_007'].split())} over {' '.join(b['FEATURES_DESC_006A'].split())}"
+        name = bridge_name(b)
         municipal = b["OWNER_022"] in MUNICIPAL_OWNERS
         base = {"bridge": key, "bdept": f"{key[0]}-{key[1:3]}-{key[3:6]}", "bin": key[6:], "town": b["TOWN"], "name": name,
-                "owner_code": b["OWNER_022"], "district": b["HIGHWAY_DISTRICT_002"], "source_label": "SIMULATED report; real NBI bridge"}
+                "owner_code": b["OWNER_022"], "district": b["HIGHWAY_DISTRICT_002"], "source_label": "real NBI bridge; see each finding for report label"}
 
         # 1. Work orders for Critical / Severe-ASAP findings with no covering order (R5)
         for fl in [x for x in fls if x["rule_id"] == "R5"]:
@@ -136,7 +137,13 @@ def build(con):
             why, plans = crew_plan(con, b, f)
             contract = any("CONTRACTOR" in (p["crew"] or "") for p in plans)
             costs = cost(con, f["element"], f["qty"], f["unit"])
-            content = {**base,
+            hours = crewlib.job_hours(f["element"], crit)
+            for p in plans:
+                if p.get("crew"):
+                    bl = crewlib.backlog(con, p["crew"])
+                    p["backlog"] = {k: bl[k] for k in ("queued_orders", "queued_hours", "weeks_of_work", "winter_deferred_orders")}
+            bump = crewlib.bump_impact(con, plans[0]["crew"], hours["hours"]) if crit and hours and plans[0].get("crew") else None
+            content = {**base, "source_label": f["source_label"], "job_hours": hours, "bump_impact": bump,
                        "summary": f"{'EMERGENCY ' if crit else ''}Repair {f['element'] or f['item']}: {f['description']} "
                                   f"({f['qty']:g} {f['unit']}).",
                        "finding": source(f), "severity": f["severity_raw"], "urgency": f["urgency_raw"],
