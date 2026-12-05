@@ -1,0 +1,266 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-heading: var(--font-ui-sans);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+/* BridgeWatch tokens: see design/DESIGN.md */
+@theme inline {
+  --color-condition-good: var(--condition-good);
+  --color-condition-good-foreground: var(--condition-good-foreground);
+  --color-condition-fair: var(--condition-fair);
+  --color-condition-fair-foreground: var(--condition-fair-foreground);
+  --color-condition-poor: var(--condition-poor);
+  --color-condition-poor-foreground: var(--condition-poor-foreground);
+  --color-cs-1: var(--cs-1);
+  --color-cs-2: var(--cs-2);
+  --color-cs-3: var(--cs-3);
+  --color-cs-4: var(--cs-4);
+  --color-priority: var(--priority);
+  --color-priority-foreground: var(--priority-foreground);
+  --color-priority-1: var(--priority-1);
+  --color-priority-2: var(--priority-2);
+  --color-priority-3: var(--priority-3);
+  --color-priority-4: var(--priority-4);
+
+  --color-priority-subtle: var(--priority-subtle);
+
+  --font-sans: var(--font-ui-sans);
+  --font-mono: var(--font-ui-mono);
+}
+
+/*
+ * Type scale v2 (design/DESIGN.md). Overrides Tailwind's defaults so every existing
+ * text-xs / text-sm grows with no code change. Nothing renders under 13px.
+ */
+@theme {
+  --text-xs: 0.8125rem;          /* 13px: tags, badges, axis ticks only */
+  --text-xs--line-height: 1.125rem;
+  --text-sm: 0.9375rem;          /* 15px: secondary text, table cells, captions */
+  --text-sm--line-height: 1.375rem;
+  --text-base: 1rem;             /* 16px: body */
+  --text-base--line-height: 1.5rem;
+  --text-lg: 1.125rem;           /* 18px: lead text, card titles */
+  --text-lg--line-height: 1.75rem;
+  --text-xl: 1.25rem;            /* 20px: section titles */
+  --text-xl--line-height: 1.75rem;
+  --text-2xl: 1.5rem;            /* 24px */
+  --text-2xl--line-height: 2rem;
+  --text-3xl: 1.875rem;          /* 30px: page titles */
+  --text-3xl--line-height: 2.25rem;
+  --text-4xl: 2.25rem;           /* 36px: KPI numbers */
+  --text-4xl--line-height: 2.5rem;
+}
+
+:root {
+  --radius: 0.5rem;
+
+  /* Shell metrics: full-bleed screens use these instead of magic numbers. */
+  --app-header-h: 3.5rem;
+  --page-gutter-x: 1rem;   /* 16px phone, 24px from sm (below) */
+  --page-gutter-y: 1.5rem;
+  --page-max: 1600px;
+
+  --background: oklch(0.985 0.002 250);
+  --foreground: oklch(0.2 0.012 250);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.22 0.012 250);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.22 0.012 250);
+  --primary: oklch(0.27 0.015 250);
+  --primary-foreground: oklch(0.985 0.002 250);
+  --secondary: oklch(0.955 0.004 250);
+  --secondary-foreground: oklch(0.27 0.015 250);
+  --muted: oklch(0.955 0.004 250);
+  --muted-foreground: oklch(0.45 0.012 250);
+  --accent: oklch(0.945 0.005 250);
+  --accent-foreground: oklch(0.22 0.012 250);
+  --destructive: oklch(0.52 0.19 27);
+  --border: oklch(0.9 0.005 250);
+  --input: oklch(0.8 0.008 250);
+  --ring: oklch(0.42 0.03 250);
+
+  /* Charts: rating-history lines (deck / superstructure / substructure) + two spares */
+  --chart-1: oklch(0.48 0.12 255);  /* deck: steel blue */
+  --chart-2: oklch(0.55 0.09 190);  /* superstructure: teal */
+  --chart-3: oklch(0.40 0.015 250); /* substructure: dark slate, dashed */
+  --chart-4: oklch(0.70 0.01 250);  /* reference lines, thresholds */
+  --chart-5: oklch(0.82 0.006 250); /* de-emphasised context series */
+
+  --sidebar: oklch(0.97 0.003 250);
+  --sidebar-foreground: oklch(0.22 0.012 250);
+  --sidebar-primary: oklch(0.27 0.015 250);
+  --sidebar-primary-foreground: oklch(0.985 0.002 250);
+  --sidebar-accent: oklch(0.93 0.006 250);
+  --sidebar-accent-foreground: oklch(0.22 0.012 250);
+  --sidebar-border: oklch(0.905 0.005 250);
+  --sidebar-ring: oklch(0.42 0.03 250);
+
+  /* NBI condition (Good 7-9 / Fair 5-6 / Poor 0-4). Text on bg/card, or fill with -foreground. */
+  --condition-good: oklch(0.49 0.11 155);
+  --condition-good-foreground: oklch(1 0 0);
+  --condition-fair: oklch(0.50 0.10 70);
+  --condition-fair-foreground: oklch(1 0 0);
+  --condition-poor: oklch(0.50 0.19 27);
+  --condition-poor-foreground: oklch(1 0 0);
+
+  /* Element condition states for stacked bars. CS1-CS3 reuse condition hues; CS4 = severe. */
+  --cs-1: var(--condition-good);
+  --cs-2: var(--condition-fair);
+  --cs-3: var(--condition-poor);
+  --cs-4: oklch(0.33 0.11 20);
+
+  /* The single "needs attention" accent (safety orange) */
+  --priority: oklch(0.54 0.165 45);
+  --priority-foreground: oklch(1 0 0);
+  /* Quiet tint behind "needs attention" callouts. Text on it stays --foreground or --priority. */
+  --priority-subtle: oklch(0.97 0.02 55);
+  /* Map point ramp, low -> high. 1 is neutral so only urgent bridges carry colour. */
+  --priority-1: oklch(0.78 0.008 250);
+  --priority-2: oklch(0.72 0.07 60);
+  --priority-3: oklch(0.65 0.13 50);
+  --priority-4: var(--priority);
+}
+
+@media (width >= 40rem) {
+  :root {
+    --page-gutter-x: 1.5rem;
+  }
+}
+
+.dark {
+  --background: oklch(0.175 0.008 250);
+  --foreground: oklch(0.94 0.004 250);
+  --card: oklch(0.21 0.009 250);
+  --card-foreground: oklch(0.94 0.004 250);
+  --popover: oklch(0.23 0.01 250);
+  --popover-foreground: oklch(0.94 0.004 250);
+  --primary: oklch(0.92 0.005 250);
+  --primary-foreground: oklch(0.21 0.009 250);
+  --secondary: oklch(0.26 0.01 250);
+  --secondary-foreground: oklch(0.94 0.004 250);
+  --muted: oklch(0.26 0.01 250);
+  --muted-foreground: oklch(0.70 0.01 250);
+  --accent: oklch(0.28 0.011 250);
+  --accent-foreground: oklch(0.94 0.004 250);
+  --destructive: oklch(0.70 0.16 25);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 14%);
+  --ring: oklch(0.75 0.02 250);
+
+  --chart-1: oklch(0.72 0.11 255);
+  --chart-2: oklch(0.74 0.09 190);
+  --chart-3: oklch(0.80 0.01 250);
+  --chart-4: oklch(0.55 0.01 250);
+  --chart-5: oklch(0.40 0.008 250);
+
+  --sidebar: oklch(0.195 0.008 250);
+  --sidebar-foreground: oklch(0.94 0.004 250);
+  --sidebar-primary: oklch(0.92 0.005 250);
+  --sidebar-primary-foreground: oklch(0.21 0.009 250);
+  --sidebar-accent: oklch(0.27 0.01 250);
+  --sidebar-accent-foreground: oklch(0.94 0.004 250);
+  --sidebar-border: oklch(1 0 0 / 10%);
+  --sidebar-ring: oklch(0.75 0.02 250);
+
+  --condition-good: oklch(0.76 0.12 155);
+  --condition-good-foreground: oklch(0.18 0.01 250);
+  --condition-fair: oklch(0.80 0.11 80);
+  --condition-fair-foreground: oklch(0.18 0.01 250);
+  --condition-poor: oklch(0.72 0.15 25);
+  --condition-poor-foreground: oklch(0.18 0.01 250);
+
+  --cs-4: oklch(0.58 0.16 20);
+
+  --priority: oklch(0.75 0.15 52);
+  --priority-foreground: oklch(0.18 0.01 250);
+  --priority-subtle: oklch(0.26 0.04 50);
+  --priority-1: oklch(0.45 0.008 250);
+  --priority-2: oklch(0.58 0.07 60);
+  --priority-3: oklch(0.67 0.12 52);
+  --priority-4: var(--priority);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    @apply font-sans;
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    @apply bg-background text-base text-foreground;
+    font-optical-sizing: auto;
+  }
+  h1, h2, h3, h4 {
+    text-wrap: balance;
+  }
+  p, li, dd {
+    text-wrap: pretty;
+  }
+  button:not(:disabled), [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+  /* One visible focus ring for everything that is not a shadcn control (those draw their own ring). */
+  :is(a, summary, abbr[tabindex], [tabindex]:not([data-slot], [tabindex="-1"]), [data-slot="term"]):focus-visible {
+    outline: 3px solid var(--ring);
+    outline-offset: 2px;
+    border-radius: 0.25rem;
+  }
+  ::selection {
+    background: color-mix(in oklch, var(--ring) 25%, transparent);
+  }
+}
+
+/* Respect reduced motion everywhere, including Recharts, skeletons and sidebar slides. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
