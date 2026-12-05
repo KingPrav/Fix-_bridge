@@ -125,7 +125,7 @@ name = st.sidebar.text_input("Your name", value=st.session_state.get("name", "")
 role = st.sidebar.selectbox("Role", ROLES)
 st.session_state["name"] = name
 st.sidebar.caption("Demo identity. Production would use state single sign-on.")
-page = st.sidebar.radio("View", ["Queue", "Bridge", "Overdue critical", "Crews", "Costs", "Ask Grok", "Audit log", "Data quality"])
+page = st.sidebar.radio("View", ["Decisions", "Queue", "Bridge", "Overdue critical", "Crews", "Costs", "Ask Grok", "Audit log", "Data quality"])
 st.sidebar.divider()
 st.sidebar.caption("Bridge identities and NBI data are real. Inspection findings are SIMULATED hackathon data, "
                    "not real conditions.")
@@ -137,8 +137,184 @@ if not c.execute("SELECT COUNT(*) FROM priorities").fetchone()[0]:
 ui.hazard()
 
 
+# ---------------- decisions (home) ----------------
+if page == "Decisions":
+    from agent.decide import act as decide_act
+    st.header("Decisions")
+    st.caption("One decision per bridge: what we do, when, with which crew, how traffic is handled, and what it means for "
+               "the public. Built from the inspection findings, MassDOT rules, crew calendar, bid prices, season, holidays "
+               "and the bridge inventory. Sign it, change it, or reject it.")
+    pf_row = c.execute("SELECT content_json FROM decisions WHERE decision_id='PORTFOLIO'").fetchone()
+    rows = c.execute("SELECT * FROM decisions WHERE decision_id!='PORTFOLIO' ORDER BY CASE status WHEN 'signed' THEN 2 "
+                     "WHEN 'rejected' THEN 3 ELSE 0 END").fetchall()
+    if not pf_row or not rows:
+        st.info("No decisions yet. Run `python run_pipeline.py`.")
+        st.stop()
+    pf = json.loads(pf_row[0])
+    decs = [(r, json.loads(r["content_json"])) for r in rows]
+    open_ = [(r, d) for r, d in decs if r["status"] in ("proposed", "override")]
+    VERDICT_C = {"ACT NOW": ui.RED, "SCHEDULE": ui.ORANGE, "PLAN FOR SEASON": ui.YELLOW}
+    ui.kpis([("Act now", sum(d["verdict"] == "ACT NOW" for _, d in open_), ui.RED),
+             ("To sign", len(open_), ui.ORANGE),
+             ("Critical done by", pd.Timestamp(pf["critical_done_by"]).strftime("%b %d") if pf["critical_done_by"] else "-", ui.RED),
+             ("Extra crew needed", len(pf.get("extra_crew_needed", [])), ui.RED if pf.get("extra_crew_needed") else ui.GREEN),
+             ("Repair cost", costlib.money(pf["total_cost"]), ui.YELLOW),
+             ("Signed", sum(r["status"] == "signed" for r, _ in decs), ui.BLUE)])
+    st.write("")
+
+    st.subheader("Crew plan across all bridges")
+    st.caption("Every crew, every decision, side by side. Red = critical, orange = scheduled now, yellow = seasonal "
+               "(spring or summer low flow), blue = signed. Gaps are free crew time.")
+    bars = []
+    for r, d in decs:
+        if r["status"] == "rejected":
+            continue
+        for p in d["phases"]:
+            if p["crew"] and p["start"]:
+                color = "Signed" if r["status"] == "signed" else ("Critical" if p["critical"] else
+                                                                  "Now" if p["phase"] == "now" else "Seasonal")
+                bars.append({"crew": p["crew"], "start": p["start"],
+                             "end": (pd.Timestamp(p["end"]) + pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
+                             "bridge": f"{d['town']} {d['bdept']}", "what": p["label"] + ": " + ", ".join(sorted({j['work'] for j in p['jobs']})),
+                             "kind": color, "traffic": p["traffic"]["option"] if p["traffic"] else ""})
+    gdf = pd.DataFrame(bars)
+    if not gdf.empty:
+        gscale = alt.Scale(domain=["Critical", "Now", "Seasonal", "Signed"], range=[ui.RED, ui.ORANGE, ui.YELLOW, ui.BLUE])
+        today_rule = alt.Chart(pd.DataFrame({"d": [db.TODAY.isoformat()]})).mark_rule(color="#E6E3DC", strokeDash=[4, 4]).encode(x="d:T")
+        gantt = alt.Chart(gdf).mark_bar(cornerRadius=3, height=18).encode(
+            x=alt.X("start:T", title=None, axis=alt.Axis(format="%b %d", labelColor="#A9ADB4", grid=True, gridColor="#2A2F36")),
+            x2="end:T",
+            y=alt.Y("crew:N", title=None, axis=alt.Axis(labelColor="#E6E3DC", labelFontSize=12)),
+            color=alt.Color("kind:N", scale=gscale, legend=alt.Legend(orient="top", title=None, labelColor="#C9CCD1")),
+            tooltip=["bridge", "crew", "what", "traffic", alt.Tooltip("start:T", format="%b %d"), alt.Tooltip("end:T", format="%b %d")])
+        st.altair_chart((gantt + today_rule).properties(height=40 * gdf.crew.nunique() + 40)
+                        .configure_view(strokeWidth=0).configure(background="transparent"), width="stretch")
+        par = pf["crews_in_parallel"][:4]
+        st.caption(f"Crews working on these decisions in the next 4 weeks: {', '.join(map(str, par))} of {len(pf['crews'])}. "
+                   "In-house crews are booked or held by the winter rule until spring; the contract crews carry the critical work.")
+
+    st.subheader("Decisions waiting for you")
+    label = lambda i: (f"{decs[i][1]['verdict']} · #{decs[i][1]['rank']} {decs[i][1]['town']} {decs[i][1]['bdept']}"
+                       f"{' · SIGNED' if decs[i][0]['status'] == 'signed' else ' · REJECTED' if decs[i][0]['status'] == 'rejected' else ''}")
+    for i, (r, d) in enumerate(decs[:8]):
+        if r["status"] not in ("proposed", "override"):
+            continue
+        p0 = d["phases"][0]
+        vh = sum((p["traffic"] or {}).get("vehicle_hours") or 0 for p in d["phases"])
+        ui.card(ui.chip(d["verdict"], VERDICT_C[d["verdict"]]) + f"<b>#{d['rank']} {html.escape(d['town'])} {d['bdept']}</b> "
+                f"&nbsp;{html.escape(d['name'])}<br>{html.escape(d['headline'])}",
+                VERDICT_C[d["verdict"]],
+                meta=f"Public delay ~{vh:,} vehicle-hours · {costlib.money(d['total_cost'])} · "
+                     f"{d['facts']['adt']:,} vehicles/day · {d['facts']['route_class']}")
+    pick = st.selectbox("Open a decision", range(len(decs)), format_func=label)
+    r, d = decs[pick]
+    st.divider()
+
+    # ---- one decision ----
+    vc = VERDICT_C[d["verdict"]]
+    st.markdown(ui.chip(d["verdict"], vc) + (ui.chip("signed", ui.BLUE) if r["status"] == "signed" else "")
+                + (ui.chip("changed by engineer", ui.YELLOW) if r["status"] == "override" else ""), unsafe_allow_html=True)
+    st.markdown(f"### {d['town']} {d['bdept']} {d['bin']}: {d['name']}")
+    ui.card(f"<b>Decision.</b> {html.escape(d['headline'])}", vc)
+    fx = d["facts"]
+    st.caption(f"{fx['adt']:,} vehicles/day · {fx['trucks_pct']:g}% trucks ({fx['trucks_per_day']}/day) · {fx['lanes']} lane(s), "
+               f"{fx['direction']} · {fx['route_class']} · detour {fx['detour_km']:g} km · crosses {fx['under']} · risk rank #{d['rank']}")
+
+    left, right = st.columns(2)
+    with left:
+        st.markdown("#### Why, and why now")
+        for p in d["phases"]:
+            ui.card(f"<b>{p['label']}</b>: {html.escape(p['why_when'])}", ui.RED if p["critical"] else ui.ORANGE if p["phase"] == "now" else ui.YELLOW)
+        for f in d["flags"][:4]:
+            ui.card(ui.chip(f["severity"], ui.SEVERITY.get(f["severity"], ui.GREY)) + html.escape(f["message"]),
+                    ui.SEVERITY.get(f["severity"], ui.GREY), meta=html.escape(f"{f['rule_cite']} · {f['report_id']}"))
+    with right:
+        st.markdown("#### What happens")
+        for p in d["phases"]:
+            when = (f"{pd.Timestamp(p['start']):%a %b %d} - {pd.Timestamp(p['end']):%a %b %d}" if p["start"] else "no crew slot found")
+            works = "<br>".join(f"&bull; {html.escape(j['work'])}: {html.escape(j['description'] or '')} ({j['qty']:g} {j['unit']})"
+                                for j in p["jobs"])
+            ui.card(f"<b>{p['label']} &middot; {when} &middot; {p['crew'] or 'no crew'}</b><br>{works}<br>"
+                    f"<b>Traffic:</b> {html.escape(p['traffic']['plan'] if p['traffic'] else 'no feasible plan')}",
+                    ui.RED if p["critical"] else ui.ORANGE if p["phase"] == "now" else ui.YELLOW,
+                    meta=f"{p['hours']:g} crew-hours · {p['days']} working day(s) · {costlib.money(p['cost'])}"
+                         + (f" · {p['cost_unpriced']} item(s) need an estimator" if p["cost_unpriced"] else ""))
+
+    st.markdown("#### Consequences")
+    cons = d["consequences"]
+    ICONS = [("traffic", "Traffic", ui.ORANGE), ("trucks", "Trucks and detour", ui.ORANGE),
+             ("transit", "Transit and school buses", ui.BLUE), ("emergency", "Emergency services", ui.RED),
+             ("crews", "Crews and other work", ui.YELLOW), ("cost", "Cost", ui.YELLOW)]
+    cols = st.columns(3)
+    k = 0
+    for key_, title, col in ICONS:
+        if cons.get(key_):
+            with cols[k % 3]:
+                ui.card(f"<b>{title}</b><br>" + "<br>".join(html.escape(x) for x in cons[key_]), col)
+            k += 1
+    sc = st.columns(2)
+    with sc[0]:
+        notes = [w for p in d["phases"] for w in p["weather"]]
+        ui.card("<b>Season and weather</b><br>" + ("<br>".join(html.escape(x) for x in notes) or "No season limits for this work."), "#5B6B7F")
+    with sc[1]:
+        notes = [h for p in d["phases"] for h in p["holidays"]]
+        ui.card("<b>Holidays and events</b><br>" + ("<br>".join(html.escape(x) for x in notes) or "No holiday windows in the work dates."), "#5B6B7F")
+
+    st.markdown("#### Options considered and not chosen")
+    alts = pd.DataFrame(d["alternatives"])
+    if not alts.empty:
+        st.dataframe(alts.style.map(lambda v: ui.cell(ui.RED) if v in ("not possible", "not allowed") else
+                                    ui.cell(ui.YELLOW) if str(v).startswith(("more delay", "not recommended")) else "",
+                                    subset=["verdict"]),
+                     hide_index=True, width="stretch", column_config={"why": st.column_config.TextColumn(width="large")})
+    if d["forms"]:
+        st.caption("Paperwork that goes with this decision: " + "; ".join(
+            f"{TYPE_LABEL.get(f['type'], f['type'])} ({f['status']}, needs {f['required_role']})" for f in d["forms"])
+            + ". Open them in the Bridge view.")
+
+    st.markdown("#### Your call")
+    if r["status"] == "signed":
+        last = c.execute("SELECT * FROM audit_log WHERE object_id=? AND action='signed_decision' ORDER BY id DESC LIMIT 1",
+                         (r["decision_id"],)).fetchone()
+        if last:
+            st.success(f"Signed by {last['actor']} ({last['role']}) at {last['ts']}. Crews are booked. Hash {last['content_hash'][:16]}…")
+    elif r["status"] == "rejected":
+        st.warning("Rejected. It will be re-proposed on the next pipeline run if the findings are still open.")
+    elif not name.strip():
+        st.info("Enter your name in the sidebar to act on this decision.")
+    elif role not in ("District Bridge Engineer", "DBIE"):
+        st.error("Decisions are signed by the District Bridge Engineer (or the DBIE for inspection-driven critical work).")
+    else:
+        agree = st.checkbox(decide_act.SCOPE, key=f"dsc-{r['decision_id']}")
+        b1, b2, b3 = st.columns([1, 2, 1])
+        if b1.button("Sign decision", type="primary", key=f"dsg-{r['decision_id']}"):
+            if not agree:
+                st.error("Tick the statement first.")
+            else:
+                decide_act.sign(c, r["decision_id"], name, role)
+                st.rerun()
+        with b2.popover("Change the traffic plan"):
+            p_ = d["phases"][0]
+            feas = [o["option"] for o in p_["options"] if o["feasible"] and o["plan"]]
+            opt = st.selectbox("Use instead", feas, key=f"dop-{r['decision_id']}")
+            why = st.text_input("Reason (required)", key=f"dwr-{r['decision_id']}")
+            if st.button("Re-plan with this", key=f"dov-{r['decision_id']}"):
+                if not why.strip():
+                    st.error("Give a reason.")
+                else:
+                    decide_act.override(c, r["decision_id"], opt, why, name, role)
+                    st.rerun()
+        with b3.popover("Reject"):
+            why = st.text_input("Reason (required)", key=f"drj-{r['decision_id']}")
+            if st.button("Reject decision", key=f"drb-{r['decision_id']}"):
+                if not why.strip():
+                    st.error("Give a reason.")
+                else:
+                    decide_act.reject(c, r["decision_id"], why, name, role)
+                    st.rerun()
+
 # ---------------- queue ----------------
-if page == "Queue":
+elif page == "Queue":
     st.header("Risk-ranked queue")
     df = q("""
         SELECT p.rank, p.bridge_key, b.TOWN AS town, trim(b.FACILITY_CARRIED_007) AS carries,

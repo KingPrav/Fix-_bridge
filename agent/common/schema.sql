@@ -67,3 +67,10 @@ CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+
+-- One decision per bridge (written by agent/decide/engine.py; status changed by the app).
+CREATE TABLE IF NOT EXISTS decisions (
+  decision_id TEXT PRIMARY KEY, bridge_key TEXT, content_json TEXT,
+  status TEXT DEFAULT 'proposed',      -- proposed | override | signed | rejected | summary
+  created_at TEXT
+);

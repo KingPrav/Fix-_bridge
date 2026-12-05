@@ -50,10 +50,17 @@ def hazard():
 
 def kpis(items):
     """items: list of (label, value, color)."""
-    cols = st.columns(len(items))
-    for col, (label, value, color) in zip(cols, items):
-        col.markdown(f'<div class="kpi" style="--c:{color}"><div class="v">{html.escape(str(value))}</div>'
-                     f'<div class="l">{html.escape(label)}</div></div>', unsafe_allow_html=True)
+    per_row = len(items) if len(items) <= 4 else 3
+    for i in range(0, len(items), per_row):
+        row = items[i:i + per_row]
+        cols = st.columns(per_row)
+        for col, (label, value, color) in zip(cols, row):
+            _kpi(col, label, value, color)
+
+
+def _kpi(col, label, value, color):
+    col.markdown(f'<div class="kpi" style="--c:{color}; margin-bottom:.6rem"><div class="v">{html.escape(str(value))}</div>'
+                 f'<div class="l">{html.escape(label)}</div></div>', unsafe_allow_html=True)
 
 
 def chip(text, color):

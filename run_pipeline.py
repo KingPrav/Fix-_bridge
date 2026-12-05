@@ -35,4 +35,7 @@ print("\n== 4. Risk ranking")
 rank.run()
 print("\n== 5. Draft actions")
 drafts.run()
+print("\n== 6. Decide: one decision per bridge, crews planned across all bridges")
+from agent.decide import engine
+engine.run()
 print("\nDone. Start the review app with:  streamlit run agent/app/app.py")
