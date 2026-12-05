@@ -18,7 +18,7 @@ CSS = f"""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@500;600&display=swap');
 html, body, [class*="st-"], .stMarkdown, .stText {{ font-family: 'Barlow', 'Helvetica Neue', Arial, sans-serif; }}
-[data-testid="stIconMaterial"], [class*="material-symbols"], [data-testid="stExpanderIcon"] span {{
+[data-testid="stIconMaterial"], [class*="material-symbols"], [data-testid="stExpanderIcon"] {{
   font-family: 'Material Symbols Rounded' !important; }}
 h1, h2, h3, [data-testid="stMetricValue"] {{ font-family: 'Barlow Condensed', 'Arial Narrow', sans-serif !important;
   letter-spacing: .02em; }}

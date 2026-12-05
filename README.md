@@ -19,6 +19,7 @@ Engineers get more inspection reports than they have time to read, so serious pr
 | 6. Engineer review and signature | `agent/app/app.py` | `drafts.status`, `audit_log` |
 | 7. Crew workload: job hours, backlog, what a critical job bumps | `agent/actions/crews.py` | `assignments` (on approval) |
 | 8. Ask Grok about the queue (read-only lookups) | `agent/app/chat.py` | `audit_log` |
+| 8b. Repair cost estimates and budget funding line | `agent/actions/costs.py` | `drafts.content_json.cost_estimate`, Costs view |
 | 9. PDF of any approved or signed draft, with hash | `agent/actions/export.py` | download |
 
 Rules:
@@ -33,6 +34,8 @@ Rules:
 | R6 | NOAA floods within 30 km since the last inspection of a scour-sensitive bridge | FHWA Item 113, BIH 4.5.9 |
 
 Drafts: work orders (crew from the crews calendar, winter restriction, costs from real MassDOT bid prices), Critical Deficiency forms, Item 113 re-evaluation requests, inventory corrections, post-flood inspection requests, letters to towns, Small Bridge Program eligibility.
+
+Costs: every work order is priced from real MassDOT bid tabulations (3 contracts, 2026). Report quantities (SF, LF, EA) are converted to bid units (CY, TON, LB) with named assumptions such as patch depth or riprap apron size; each estimate lists its bid items, unit prices and assumptions, and the Costs view lets the engineer change the assumptions, set a budget and see which work fits (critical first, then by risk rank). Painting, debris clearing and items with no matching bid unit are marked "needs estimator" instead of guessed. Estimates exclude mobilization, traffic control, design and contingency.
 
 Crews: each work-order draft shows typical job hours (from closed work orders), each crew's queue and booked-through date, and for critical work which routine jobs would slip. The engineer picks the crew; approving creates a new work order in `assignments`. The agent never schedules on its own.
 
@@ -60,7 +63,7 @@ Each stage also runs on its own, e.g. `python -m agent.rules.checks`.
 - The source data is opened read-only; the agent writes only to `agent.db`.
 - No value is invented: anything unreadable is stored as empty and marked for human review.
 - Inconsistent codes in reports are stored as written so the rules can flag them.
-- Costs only come from real bid items; otherwise the draft says "needs estimator".
+- Costs only come from real bid items, with every unit conversion assumption shown; otherwise the draft says "needs estimator".
 - Grok-read real reports must quote the text they came from; quotes not found in the PDF get low confidence, and every row needs a human check.
 - The chat can only read. It cannot sign, approve, edit or assign.
 - The agent never sends, signs or changes official records. Only people do, and every action is logged.

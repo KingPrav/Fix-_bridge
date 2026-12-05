@@ -18,6 +18,7 @@ import pypdfium2 as pdfium
 import streamlit as st
 
 from agent.common import db
+from agent.actions import costs as costlib
 from agent.actions import crews as crewlib
 from agent.app import ui
 from agent.common.codes import RATING_ITEMS
@@ -74,6 +75,23 @@ def can_sign(c, draft, role):
     return False, None, f"This draft needs the {req}."
 
 
+def cost_panel(content):
+    """Estimated cost with its basis: bid items, unit prices, assumptions."""
+    e = content.get("cost_estimate")
+    if not e:
+        return
+    if "median" not in e:
+        ui.card(ui.chip("Cost", ui.GREY) + f"Needs an estimator: {html.escape(e['needs_estimator'])}", ui.GREY)
+        return
+    lines = "<br>".join(f"{html.escape(x['item_no'])} {html.escape(x['item'].title())}: {x['quantity']:g} {x['unit']} "
+                        f"&times; ${x['unit_price_low']:,.0f}&ndash;${x['unit_price_high']:,.0f} "
+                        f"({x['bids_seen']} bid{'s' * (x['bids_seen'] > 1)})" for x in e["lines"])
+    assum = "; ".join(f"{v['what'].lower()} {v['value']:g} {v['unit']}" for v in e.get("assumptions", {}).values())
+    ui.card(ui.chip(f"Est. {costlib.money(e['median'])}", ui.ORANGE)
+            + f"<b>{costlib.money(e['low'])} &ndash; {costlib.money(e['high'])}</b> from MassDOT bid prices<br>{lines}",
+            ui.ORANGE, meta=(f"Assumes {html.escape(assum)}. " if assum else "") + html.escape(e["excludes"]))
+
+
 def crew_panel(c, d, content):
     """Job size, crew queue and what a critical job pushes back. Information for the engineer's call."""
     h = content.get("job_hours")
@@ -107,7 +125,7 @@ name = st.sidebar.text_input("Your name", value=st.session_state.get("name", "")
 role = st.sidebar.selectbox("Role", ROLES)
 st.session_state["name"] = name
 st.sidebar.caption("Demo identity. Production would use state single sign-on.")
-page = st.sidebar.radio("View", ["Queue", "Bridge", "Overdue critical", "Crews", "Ask Grok", "Audit log", "Data quality"])
+page = st.sidebar.radio("View", ["Queue", "Bridge", "Overdue critical", "Crews", "Costs", "Ask Grok", "Audit log", "Data quality"])
 st.sidebar.divider()
 st.sidebar.caption("Bridge identities and NBI data are real. Inspection findings are SIMULATED hackathon data, "
                    "not real conditions.")
@@ -134,6 +152,10 @@ if page == "Queue":
         ORDER BY p.rank""")
     df["top reason"] = df.reasons_json.map(lambda s: json.loads(s)[0]["why"] if json.loads(s) else "")
     only = st.toggle("Only bridges with open flags", value=True)
+    cost_by = {}
+    for bk, cj in c.execute("SELECT bridge_key, content_json FROM drafts WHERE type='work_order' AND status!='rejected'"):
+        cost_by[bk] = cost_by.get(bk, 0) + ((json.loads(cj).get("cost_estimate") or {}).get("median") or 0)
+    df["est_cost"] = df.bridge_key.map(cost_by).fillna(0)
     df["risk"] = ["CRITICAL" if r.critical_flags else "HIGH" if r.high_flags else "WATCH" if r.all_flags else "OK"
                   for r in df.itertuples()]
     view = df[df.all_flags > 0] if only else df
@@ -145,7 +167,7 @@ if page == "Queue":
     ui.legend([("Critical: act now", ui.RED), ("High: this cycle", ui.ORANGE), ("Watch", ui.YELLOW), ("No open flags", ui.GREEN)])
     risk_color = {"CRITICAL": ui.RED, "HIGH": ui.ORANGE, "WATCH": ui.YELLOW, "OK": ui.GREEN}
     cols = ["rank", "risk", "bridge_key", "town", "carries", "crosses", "score", "critical_flags", "high_flags",
-            "all_flags", "awaiting_signature", "top reason"]
+            "all_flags", "awaiting_signature", "est_cost", "top reason"]
     styled = (view[cols].style
               .map(lambda v: ui.cell(risk_color[v]), subset=["risk"])
               .map(lambda v: ui.cell(ui.RED) if v else "", subset=["critical_flags"])
@@ -154,7 +176,8 @@ if page == "Queue":
                  column_config={"score": st.column_config.ProgressColumn("score", format="%.0f", min_value=0,
                                                                          max_value=float(df.score.max())),
                                 "bridge_key": "bridge", "critical_flags": "critical", "high_flags": "high",
-                                "all_flags": "all flags", "awaiting_signature": "to sign"})
+                                "all_flags": "all flags", "awaiting_signature": "to sign",
+                                "est_cost": st.column_config.NumberColumn("est. repair cost", format="dollar")})
     pick = st.selectbox("Open a bridge", view.bridge_key, format_func=lambda k: f"{k} - {df.set_index('bridge_key').town[k]}")
     if st.button("Open"):
         st.session_state["bridge"] = pick
@@ -244,6 +267,7 @@ elif page == "Bridge":
                          expanded=d["status"] == "draft" and d["type"] in ("critical_deficiency_form", "work_order")):
             st.write(content.get("summary"))
             if d["type"] == "work_order":
+                cost_panel(content)
                 crew_panel(c, d, content)
             st.json(content, expanded=False)
             if d["status"] != "draft":
@@ -419,6 +443,102 @@ elif page == "Crews":
     else:
         st.dataframe(a.style.map(lambda v: ui.cell(ui.RED if v == "Emergency" else ui.ORANGE), subset=["priority"]),
                      hide_index=True, width="stretch")
+
+# ---------------- costs ----------------
+elif page == "Costs":
+    st.header("Repair cost and budget")
+    st.caption("Estimates use real MassDOT bid prices (3 contracts, 2026). Report quantities are converted to bid units "
+               "with the assumptions below; change them and every number updates. " + costlib.EXCLUDES)
+    f1, f2, f3 = st.columns([1.2, 1.2, 2])
+    district = f1.selectbox("District", ["All districts", "01", "06"],
+                            format_func=lambda d: d if d.startswith("All") else f"District {int(d)}")
+    budget = f2.number_input("Budget available ($)", min_value=0, value=1_000_000, step=100_000, format="%d")
+    sev_pick = f3.multiselect("Severity", ["Critical", "Severe", "Moderate", "Minor"], default=["Critical", "Severe"])
+    with st.expander("Assumptions (edit to see the effect)", icon=":material/tune:"):
+        a = {}
+        cols = st.columns(3)
+        for i, (k, (dv, unit, what)) in enumerate(costlib.ASSUMPTIONS.items()):
+            a[k] = cols[i % 3].number_input(f"{what} ({unit})", value=float(dv), min_value=0.0, step=0.5, key=f"as-{k}")
+    rows = []
+    for d in c.execute("SELECT d.*, p.rank FROM drafts d JOIN priorities p USING(bridge_key) "
+                       "WHERE d.type='work_order' AND d.status!='rejected'"):
+        j = json.loads(d["content_json"])
+        fnd = c.execute("SELECT element, qty, unit, description FROM findings WHERE finding_id=?",
+                        (j["finding"]["finding_id"],)).fetchone()
+        if not fnd or j.get("severity") not in sev_pick or (district[0] != "A" and j.get("district") != district):
+            continue
+        e = costlib.estimate(fnd["element"], fnd["qty"], fnd["unit"], j["severity"] == "Critical", a, fnd["description"] or "")
+        rows.append({"rank": d["rank"], "bridge": f"{j['bdept']} {j['bin']}", "town": j["town"], "severity": j["severity"],
+                     "work": f"{fnd['element']}: {fnd['description']} ({fnd['qty']:g} {fnd['unit']})",
+                     "low": e.get("low"), "mid": e.get("median"), "high": e.get("high"),
+                     "priced with": "; ".join(f"{x['item']} {x['quantity']:g} {x['unit']}" for x in e.get("lines", []))
+                     or e.get("needs_estimator"), "status": d["status"]})
+    if not rows:
+        st.info("No work orders match these filters.")
+        st.stop()
+    df = pd.DataFrame(rows)
+    sev_order = {"Critical": 0, "Severe": 1, "Moderate": 2, "Minor": 3}
+    df = df.sort_values(by=["severity", "rank"], key=lambda s_: s_.map(sev_order) if s_.name == "severity" else s_)
+    priced = df[df.mid.notna()].copy()
+    priced["cumulative"] = priced.mid.cumsum()
+    priced["funded"] = priced.cumulative <= budget
+    df = df.merge(priced[["cumulative", "funded"]], left_index=True, right_index=True, how="left")
+    crit_unfunded = int(((df.severity == "Critical") & (df.funded == False)).sum())  # noqa: E712
+    ui.kpis([("Repair backlog", costlib.money(priced.mid.sum()), ui.ORANGE),
+             ("Critical work", costlib.money(priced[priced.severity == "Critical"].mid.sum()), ui.RED),
+             ("Funded", f"{int(priced.funded.sum())} of {len(priced)}", ui.GREEN),
+             ("Critical unfunded", crit_unfunded, ui.RED if crit_unfunded else ui.GREEN),
+             ("Need estimator", int(df.mid.isna().sum()), ui.GREY)])
+    st.write("")
+    st.subheader("Funding line")
+    st.caption("Work in priority order: critical first, then by bridge risk rank. Bars are median estimates; whiskers show "
+               "the low-high range across bids. Everything left of the line fits the budget.")
+    ui.legend([("Critical", ui.RED), ("Severe", ui.ORANGE), ("Moderate", ui.YELLOW), ("Minor", ui.GREEN),
+               ("Beyond budget (faded)", "#3A3F47")])
+    ch = priced.reset_index(drop=True).reset_index().rename(columns={"index": "n"})
+    ch["n"] += 1
+    sev_scale = alt.Scale(domain=["Critical", "Severe", "Moderate", "Minor"], range=[ui.RED, ui.ORANGE, ui.YELLOW, ui.GREEN])
+    base = alt.Chart(ch).encode(x=alt.X("n:O", title="work order, in priority order",
+                                        axis=alt.Axis(labels=False, ticks=False, titleColor="#A9ADB4")))
+    bars = base.mark_bar(cornerRadiusTopLeft=2, cornerRadiusTopRight=2).encode(
+        y=alt.Y("mid:Q", title="median estimate ($)", axis=alt.Axis(format="$,.0s", titleColor="#A9ADB4", labelColor="#A9ADB4")),
+        color=alt.Color("severity:N", scale=sev_scale, legend=None),
+        opacity=alt.condition("datum.funded", alt.value(1), alt.value(0.25)),
+        tooltip=["bridge", "town", "severity", "work", alt.Tooltip("low:Q", format="$,.0f"),
+                 alt.Tooltip("mid:Q", format="$,.0f"), alt.Tooltip("high:Q", format="$,.0f"),
+                 alt.Tooltip("cumulative:Q", format="$,.0f"), "priced with"])
+    whisk = base.mark_rule(color="#A9ADB4", opacity=.6).encode(y="low:Q", y2="high:Q")
+    layers = bars + whisk
+    cut = int(ch.funded.sum())
+    if 0 < cut < len(ch):
+        layers += alt.Chart(pd.DataFrame({"n": [cut]})).mark_rule(color=ui.YELLOW, strokeWidth=2, strokeDash=[6, 4]) \
+            .encode(x=alt.X("n:O"), )
+    st.altair_chart(layers.properties(height=320).configure_view(strokeWidth=0).configure(background="transparent"),
+                    width="stretch")
+
+    st.subheader("By bridge")
+    byb = priced.groupby(["bridge", "town"], as_index=False).agg(mid=("mid", "sum"), jobs=("mid", "size"),
+                                                                worst=("severity", lambda s_: min(s_, key=sev_order.get)))
+    byb = byb.sort_values("mid", ascending=False).head(15)
+    st.altair_chart(alt.Chart(byb).mark_bar(cornerRadiusEnd=3).encode(
+        y=alt.Y("bridge:N", sort="-x", title=None, axis=alt.Axis(labelColor="#E6E3DC")),
+        x=alt.X("mid:Q", title="median estimate ($)", axis=alt.Axis(format="$,.0s", labelColor="#A9ADB4", titleColor="#A9ADB4")),
+        color=alt.Color("worst:N", scale=sev_scale, legend=None),
+        tooltip=["bridge", "town", "jobs", alt.Tooltip("mid:Q", format="$,.0f"), "worst"])
+        .properties(height=28 * len(byb) + 20).configure_view(strokeWidth=0).configure(background="transparent"),
+        width="stretch")
+
+    st.subheader("Work orders")
+    sev_c = {"Critical": ui.RED, "Severe": ui.ORANGE, "Moderate": ui.YELLOW, "Minor": ui.GREEN}
+    show = df[["rank", "bridge", "town", "severity", "mid", "low", "high", "funded", "cumulative", "work", "priced with", "status"]].copy()
+    show["funded"] = show.funded.map({True: "funded", False: "over budget"}).fillna("needs estimator")
+    fund_c = {"funded": ui.GREEN, "over budget": ui.RED}
+    money_col = lambda label: st.column_config.NumberColumn(label, format="dollar")
+    st.dataframe(show.style.map(lambda v: ui.cell(sev_c.get(v, ui.GREY)), subset=["severity"])
+                 .map(lambda v: ui.cell(fund_c.get(v, ui.GREY)), subset=["funded"]),
+                 hide_index=True, width="stretch",
+                 column_config={"work": st.column_config.TextColumn(width="large"), "mid": money_col("median"),
+                                "low": money_col("low"), "high": money_col("high"), "cumulative": money_col("cumulative")})
 
 # ---------------- ask grok ----------------
 elif page == "Ask Grok":

@@ -16,7 +16,7 @@ TITLES = {
     "si_a_correction": "SI&A inventory correction", "post_flood_inspection": "Post-flood special inspection request",
     "town_letter": "Letter to town", "small_bridge_program": "Small Bridge Program eligibility",
 }
-SKIP = {"summary", "finding", "crew_options", "cost_candidates", "bump_impact", "job_hours", "assumptions"}
+SKIP = {"summary", "finding", "crew_options", "cost_candidates", "cost_estimate", "bump_impact", "job_hours", "assumptions"}
 
 
 def _txt(v) -> str:
@@ -74,10 +74,20 @@ def draft_pdf(con, draft_id: str) -> bytes:
         field("Job size", f"about {c['job_hours']['hours']} h ({c['job_hours']['basis']})")
     if asg:
         field("Assigned", f"{asg['assignment_id']} to {asg['crew']}, {asg['planned_start']} to {asg['planned_end'] or '?'}")
-    est = [x["estimate"] for x in c.get("cost_candidates", []) if x.get("estimate")]
-    if est:
-        e = est[0]
-        field("Cost estimate", f"${e['low']:,.0f} - ${e['high']:,.0f} (median ${e['median']:,.0f}) from public bid tabs")
+    e = c.get("cost_estimate") or {}
+    if "median" in e:
+        field("Cost estimate", f"${e['low']:,.0f} - ${e['high']:,.0f} (median ${e['median']:,.0f}), MassDOT bid prices")
+        for x in e["lines"]:
+            field("", f"{x['item_no']} {x['item']}: {x['quantity']:g} {x['unit']} x ${x['unit_price_median']:,.2f}")
+        for a in (e.get("assumptions") or {}).values():
+            field("Assumption", f"{a['what']}: {a['value']:g} {a['unit']}")
+        field("Excludes", e["excludes"])
+    elif e.get("needs_estimator"):
+        field("Cost estimate", f"Needs estimator: {e['needs_estimator']}")
+    else:
+        old = [x["estimate"] for x in c.get("cost_candidates") or [] if x.get("estimate")]
+        if old:
+            field("Cost estimate", f"${old[0]['low']:,.0f} - ${old[0]['high']:,.0f} (median ${old[0]['median']:,.0f})")
 
     pdf.ln(5)
     line("Signature record", 11, "B", 7)

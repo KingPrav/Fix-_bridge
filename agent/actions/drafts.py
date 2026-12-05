@@ -2,7 +2,8 @@
 
 Crew choice follows the crews calendar (in-house crews cannot do structural steel, bearing replacement or scour work),
 the winter restriction (no in-house deck concrete or joint work Dec 1 - Mar 31) and crew availability.
-Costs come only from real MassDOT bid prices in derived_unit_costs; no matching item means "needs estimator".
+Costs come only from real MassDOT bid prices (agent/actions/costs.py); unit conversions use named, editable
+assumptions shown with the estimate; no matching bid item means "needs estimator".
 Drafts that an engineer already acted on are never overwritten.
 """
 from __future__ import annotations
@@ -13,32 +14,13 @@ import sys
 from datetime import date, timedelta
 
 from agent.common import db
+from agent.actions import costs as costlib
 from agent.actions import crews as crewlib
 from agent.common.codes import MUNICIPAL_OWNERS, RATING_ITEMS, bridge_name
 
 # Elements an in-house crew can repair (from CAN_DO); everything else, and every Critical finding, goes to the contractor.
 IN_HOUSE_ELEMENTS = {"Wearing surface", "Deck", "Joints", "Railing", "Signs"}
 WINTER_SENSITIVE = {"Wearing surface", "Deck", "Joints"}   # deck concrete or joint work
-
-# Element -> bid-item keywords (matched against derived_unit_costs.item_description).
-COST_ITEMS = {
-    "Scour": ["BRIDGE RIPRAP", "DUMPED RIPRAP"],
-    "Channel": ["BRIDGE RIPRAP", "DUMPED RIPRAP"],
-    "Beams/girders": ["STRUCTURAL STEEL REPAIRS", "MISCELLANEOUS STEEL REPAIRS", "TEMPORARY SHORING"],
-    "Diaphragms": ["STRUCTURAL STEEL REPAIRS", "MISCELLANEOUS STEEL REPAIRS"],
-    "Bearings": ["JACKING AND SHORING", "ANCHOR BOLT CORRECTIVE ACTION AT BEARINGS"],
-    "Railing": ["GUARDRAIL, TL-2 (SINGLE FACED)", "GUARDRAIL, TL-3 (SINGLE FACED)", "TRANSITION TO BRIDGE RAIL"],
-    "Wearing surface": ["HMA FOR PATCHING", "TEMPORARY ASPHALT PATCHING"],
-    "Deck": ["RAPID HARDENING CEMENTITIOUS PRODUCTS", "REINFORCED CONCRETE DECK EXCAVATION (PARTIAL DEPTH)"],
-    "Joints": ["SAWING AND SEALING JOINTS IN ASPHALT PAVEMENT AT BRIDGE"],
-    "Abutments": ["RAPID HARDENING CEMENTITIOUS PRODUCTS"],
-    "Piers": ["RAPID HARDENING CEMENTITIOUS PRODUCTS"],
-    "Load rating": ["TRAFFIC SIGN REMOVED AND RESET"],
-    "Signs": ["TRAFFIC SIGN REMOVED AND RESET"],
-}
-# Finding unit -> (bid unit, factor) where a direct total is meaningful.
-UNIT_COMPAT = {("LF", "FT"): 1.0, ("EA", "EA"): 1.0, ("SF", "SY"): 1 / 9, ("SY", "SY"): 1.0, ("SF", "SF"): 1.0}
-
 
 def in_winter(d: date) -> bool:
     return d.month in (12, 1, 2, 3)
@@ -47,27 +29,6 @@ def in_winter(d: date) -> bool:
 def crews(con, district):
     return {r["CREW"]: r for r in con.execute(
         "SELECT * FROM src.simulated_crews_calendar WHERE CREW LIKE ?", (f"D{int(district)}-%",))}
-
-
-def cost(con, element, qty, unit):
-    out = []
-    for kw in COST_ITEMS.get(element, []):
-        rows = con.execute("SELECT item_no, item_description, unit, low_bid_unit, avg_other_bids_unit, office_estimate_unit, source_pdf "
-                           "FROM src.derived_unit_costs WHERE item_description LIKE ?", (kw + "%",)).fetchall()
-        if not rows:
-            continue
-        lows = [float(r["low_bid_unit"]) for r in rows if r["low_bid_unit"]]
-        item = {"item_no": rows[0]["item_no"], "description": rows[0]["item_description"], "unit": rows[0]["unit"],
-                "low_bid_unit_range": [min(lows), max(lows)] if lows else None,
-                "low_bid_unit_median": statistics.median(lows) if lows else None,
-                "contracts": sorted({r["source_pdf"] for r in rows})}
-        factor = UNIT_COMPAT.get((unit, rows[0]["unit"]))
-        if factor and qty and lows:
-            q = qty * factor
-            item["estimate"] = {"quantity": round(q, 1), "unit": rows[0]["unit"],
-                                "low": round(q * min(lows)), "median": round(q * statistics.median(lows)), "high": round(q * max(lows))}
-        out.append(item)
-    return out
 
 
 def crew_plan(con, b, f):
@@ -136,7 +97,7 @@ def build(con):
             crit = f["severity_raw"] == "Critical"
             why, plans = crew_plan(con, b, f)
             contract = any("CONTRACTOR" in (p["crew"] or "") for p in plans)
-            costs = cost(con, f["element"], f["qty"], f["unit"])
+            est = costlib.estimate(f["element"], f["qty"], f["unit"], crit, description=f["description"] or "")
             hours = crewlib.job_hours(f["element"], crit)
             for p in plans:
                 if p.get("crew"):
@@ -147,8 +108,7 @@ def build(con):
                        "summary": f"{'EMERGENCY ' if crit else ''}Repair {f['element'] or f['item']}: {f['description']} "
                                   f"({f['qty']:g} {f['unit']}).",
                        "finding": source(f), "severity": f["severity_raw"], "urgency": f["urgency_raw"],
-                       "crew_reason": why, "crew_options": plans, "cost_candidates": costs or None,
-                       "cost_note": None if any("estimate" in c for c in costs) else "needs estimator (no bid item with a matching unit)",
+                       "crew_reason": why, "crew_options": plans, "cost_estimate": est,
                        "assumptions": ["Crew D1-BRG3 appears in work orders but not in the crews calendar, so it is never assigned"]
                        if b["HIGHWAY_DISTRICT_002"] == "01" else []}
             level = "formal_signature" if (crit or contract) else "quick_confirm"
@@ -253,9 +213,21 @@ def acceptance(con, verbose=True):
           if json.loads(r["content_json"])["finding"]["text"].find("Scour") >= 0]
     assert wo and json.loads(wo[0]["content_json"])["crew_options"][0]["crew"] == "D1-CONTRACTOR", "A-13-001 scour must go to D1-CONTRACTOR"
     assert all(d[t]["approval_level"] == "formal_signature" for t in ("critical_deficiency_form", "scour_113_reeval_request"))
-    for r in con.execute("SELECT content_json FROM drafts WHERE type='work_order'"):
-        for c in json.loads(r[0]).get("cost_candidates") or []:
-            assert c["item_no"], "cost without a source bid item"
+    n = est = 0
+    for r in con.execute("SELECT content_json, status FROM drafts WHERE type='work_order'"):
+        e = json.loads(r[0]).get("cost_estimate")
+        if r[1] != "draft" or e is None:
+            continue  # drafts signed before cost estimates existed keep their signed content
+        n += 1
+        if "median" in e:
+            est += 1
+            assert e["lines"] and all(x["item_no"] and x["contracts"] for x in e["lines"]), "cost without a source bid item"
+            assert e["low"] <= e["median"] <= e["high"]
+        else:
+            assert e["needs_estimator"]
+    assert est / max(n, 1) >= 0.85, f"only {est}/{n} work orders have a cost estimate"
+    if verbose:
+        print(f"Cost estimates: {est}/{n} work orders")
     if verbose:
         print("C acceptance checks passed")
 
