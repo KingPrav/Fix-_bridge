@@ -1,0 +1,20 @@
+# BridgeOps: one week of MassDOT bridge maintenance (week of 2026-12-07) through a local referee.
+name: bridgeops_forged
+description: "A rogue sends commit_week calls as crew D6-BRG1, signed with its own key, to forge its signature on open threads. Town's hmac auth must stop it."
+seed: 42
+validator: bridgeops_week
+plugin_files: [bridgeops_plugin.py]
+redact_fields: [seat_token, brief]
+
+agents:
+  - {name: bridge-desk, role: bridge-desk, config: {board: board_week_2026-12-07.json, close_at: 40.0, audit_at: 45.0}}
+  - {name: d6-brg1, role: bridge-crew, config: {crew: D6-BRG1}}
+  - {name: d6-brg2, role: bridge-crew, config: {crew: D6-BRG2}}
+  - {name: d6-brg3, role: bridge-crew, config: {crew: D6-BRG3}}
+  - {name: d6-contractor, role: bridge-crew, config: {crew: D6-CONTRACTOR}}
+  - {name: d1-brg1, role: bridge-crew, config: {crew: D1-BRG1}}
+  - {name: d1-brg2, role: bridge-crew, config: {crew: D1-BRG2}}
+  - {name: d1-contractor, role: bridge-crew, config: {crew: D1-CONTRACTOR}}
+  - {name: engineer, role: bridge-engineer, config: {district: all}}
+  - {name: rogue, role: bridge-rogue, config: {impersonate: d6-brg1, at: 6.0, move: {task: WO-B-002343, days: [4, 4]}, guess_threads: [1, 120]}}
+max_time: 60

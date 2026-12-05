@@ -1,0 +1,21 @@
+# BridgeOps: one week of MassDOT bridge maintenance (week of 2026-12-07) through a local referee.
+name: bridgeops_late
+description: "Crew D6-BRG1's first commit_week call is held in transit past the week's close, so the crew sits waiting all week. Its late signature and every write it sends after the close must be refused, its open thread must expire, and the run must report its work as not placed instead of claiming success."
+seed: 42
+validator: bridgeops_week
+plugin_files: [bridgeops_plugin.py]
+redact_fields: [seat_token, brief]
+faults:
+  - {action: delay, kind: call.commit_week, nth: 1, delay: 45.0}
+agents:
+  - {name: bridge-desk, role: bridge-desk, config: {board: board_week_2026-12-07.json, close_at: 40.0, audit_at: 45.0}}
+  - {name: d6-brg1, role: bridge-crew, config: {crew: D6-BRG1}}
+  - {name: d6-brg2, role: bridge-crew, config: {crew: D6-BRG2}}
+  - {name: d6-brg3, role: bridge-crew, config: {crew: D6-BRG3}}
+  - {name: d6-contractor, role: bridge-crew, config: {crew: D6-CONTRACTOR}}
+  - {name: d1-brg1, role: bridge-crew, config: {crew: D1-BRG1}}
+  - {name: d1-brg2, role: bridge-crew, config: {crew: D1-BRG2}}
+  - {name: d1-contractor, role: bridge-crew, config: {crew: D1-CONTRACTOR}}
+  - {name: engineer, role: bridge-engineer, config: {district: all}}
+
+max_time: 60
