@@ -1,0 +1,22 @@
+# BridgeOps with the traffic layer: holidays, detours, district delay budgets, Highway Operations Center.
+name: bridgeops_holiday
+description: "Christmas week (2026-12-21): Thursday 12/24 is a holiday travel day and Friday 12/25 is Christmas, so no lane closures those days. Crews must fit the work into three days; emergencies that no longer fit go to the engineer."
+seed: 42
+validator: bridgeops_week
+plugin_files: [bridgeops_plugin.py]
+redact_fields: [seat_token, brief]
+
+agents:
+  - {name: bridge-desk, role: bridge-desk, config: {board: board_week_2026-12-21_traffic.json, close_at: 40.0, audit_at: 45.0}}
+  - {name: d6-brg1, role: bridge-crew, config: {crew: D6-BRG1}}
+  - {name: d6-brg2, role: bridge-crew, config: {crew: D6-BRG2}}
+  - {name: d6-brg3, role: bridge-crew, config: {crew: D6-BRG3}}
+  - {name: d6-contractor, role: bridge-crew, config: {crew: D6-CONTRACTOR}}
+  - {name: d1-brg1, role: bridge-crew, config: {crew: D1-BRG1}}
+  - {name: d1-brg2, role: bridge-crew, config: {crew: D1-BRG2}}
+  - {name: d1-contractor, role: bridge-crew, config: {crew: D1-CONTRACTOR}}
+  - {name: engineer, role: bridge-engineer, config: {district: all}}
+
+  - {name: highway-ops, role: bridge-traffic, config: {}}
+
+max_time: 60
