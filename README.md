@@ -1,0 +1,58 @@
+# Bridge inspection agent
+
+Grok Bot Hackathon, Bridges track.
+
+Engineers get more inspection reports than they have time to read, so serious problems slip through. This agent reads every report, checks it against MassDOT rules and the bridge inventory, ranks bridges by risk, and drafts the work orders and forms. An engineer reviews and signs everything before it leaves the system.
+
+> Bridge identities and inventory (NBI) data are real. Inspection findings, work orders and crews are SIMULATED hackathon data and do not describe real conditions.
+
+## What it does
+
+| Stage | Module | Output |
+|---|---|---|
+| 1. Read text reports (deterministic, no LLM) | `agent/ingest/parse_text.py` | `reports`, `findings` with page citations |
+| 2. Read scanned reports with Grok vision | `agent/ingest/extract_scans.py` | same tables, plus accuracy vs the text twin |
+| 3. Rule checks, each citing its rule | `agent/rules/checks.py` | `flags` |
+| 4. Risk ranking with reasons | `agent/rules/rank.py` | `priorities` |
+| 5. Draft actions (never sent) | `agent/actions/drafts.py` | `drafts` |
+| 6. Engineer review and signature | `agent/app/app.py` | `drafts.status`, `audit_log` |
+
+Rules:
+
+| Rule | Checks | Source |
+|---|---|---|
+| R1 | Critical findings must be Immediate, and only Critical findings may be Immediate | MassDOT BIH 4.6.4 |
+| R2 | Report ratings that disagree with the inventory | BIH 4.10.3 (6-7) |
+| R3 | Rating drops to 4, or from 4 to 3 | BIH 4.5.10 |
+| R4 | Scour evidence while Item 113 says not scour critical | BIH 4.5.9 |
+| R5 | Critical or Severe/ASAP findings with no open work order that addresses them; 1-month critical follow-up | BIH 4.7.3 |
+| R6 | NOAA floods within 30 km since the last inspection of a scour-sensitive bridge | FHWA Item 113, BIH 4.5.9 |
+
+Drafts: work orders (crew from the crews calendar, winter restriction, costs from real MassDOT bid prices), Critical Deficiency forms, Item 113 re-evaluation requests, inventory corrections, post-flood inspection requests, letters to towns, Small Bridge Program eligibility.
+
+Human sign-off follows MassDOT BIH 4.10: drafts are routed to the role that must sign; reports with any rating of 5 or below need the DBIE personally. Every signature stores a SHA-256 hash of the exact content; the audit log is append-only (enforced by database triggers).
+
+## Run it
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+Put the hackathon data in `data/bridges/` (from https://github.com/Enlaye/Grokathon, folder `data/bridges`), or set `BRIDGES_DATA_DIR`.
+
+```bash
+cp .env.example .env        # add XAI_API_KEY and GROK_VISION_MODEL to enable scanned reports
+python run_pipeline.py      # builds agent.db and runs every acceptance check
+streamlit run agent/app/app.py
+```
+
+Each stage also runs on its own, e.g. `python -m agent.rules.checks`.
+
+## Guardrails
+
+- The source data is opened read-only; the agent writes only to `agent.db`.
+- No value is invented: anything unreadable is stored as empty and marked for human review.
+- Inconsistent codes in reports are stored as written so the rules can flag them.
+- Costs only come from real bid items; otherwise the draft says "needs estimator".
+- The agent never sends, signs or changes official records. Only people do, and every action is logged.
