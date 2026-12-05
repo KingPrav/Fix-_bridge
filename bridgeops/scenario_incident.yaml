@@ -1,0 +1,22 @@
+# BridgeOps with the traffic layer: holidays, detours, district delay budgets, Highway Operations Center.
+name: bridgeops_incident
+description: "Week of 2026-12-07 with traffic rules, and a live incident: on Wednesday a water-main break in the South End blocks the road that the Shawmut Ave bridge closure was detouring traffic onto. The Highway Operations Center reports it mid-week; every closure whose detour runs through it is bumped, and the crews must re-plan those jobs on clear days."
+seed: 42
+validator: bridgeops_week
+plugin_files: [bridgeops_plugin.py]
+redact_fields: [seat_token, brief]
+
+agents:
+  - {name: bridge-desk, role: bridge-desk, config: {board: board_week_2026-12-07_traffic.json, close_at: 40.0, audit_at: 45.0}}
+  - {name: d6-brg1, role: bridge-crew, config: {crew: D6-BRG1}}
+  - {name: d6-brg2, role: bridge-crew, config: {crew: D6-BRG2}}
+  - {name: d6-brg3, role: bridge-crew, config: {crew: D6-BRG3}}
+  - {name: d6-contractor, role: bridge-crew, config: {crew: D6-CONTRACTOR}}
+  - {name: d1-brg1, role: bridge-crew, config: {crew: D1-BRG1}}
+  - {name: d1-brg2, role: bridge-crew, config: {crew: D1-BRG2}}
+  - {name: d1-contractor, role: bridge-crew, config: {crew: D1-CONTRACTOR}}
+  - {name: engineer, role: bridge-engineer, config: {district: all}}
+
+  - {name: highway-ops, role: bridge-traffic, config: {incidents: [{at: 20.0, day: 2, lat: 42.34737, lon: -71.073163, radius_m: 120, note: "water-main break in the South End, on the Shawmut Ave detour"}]}}
+
+max_time: 60

@@ -17,10 +17,25 @@ Rules
   not_yours           a crew can only place its own tasks; others go through a handoff
   engineer_signoff    changes to Emergency / Repair work, or on Poor or posted bridges, need the engineer
 
+Traffic rules (only when the board carries a "traffic" section, from traffic.py via build_board.py --traffic)
+  holiday_moratorium  no lane closure on a holiday or on the working day before one (holiday travel); Emergency
+                      work is exempt (it still counts toward the budget others see)
+  detour_conflict     two closures the same day may not send traffic onto each other: if bridge B lies on bridge
+                      A's alternate route, A and B are not closed on the same day
+  traffic_budget      the delay all closures in a district add on one day (vehicle-hours, from ADT x detour) stays
+                      within the district's daily budget (Emergency work exempt)
+  incident_on_detour  a live incident (crash, water main, event) reported by the Highway Operations Center blocks
+                      closures whose detour runs through it on that day; committed work it hits is bumped back to
+                      the crew to re-plan
+  traffic_signoff     closures whose daily delay is over the sign-off threshold need the "traffic" seat (the
+                      Highway Operations Center) to sign as well
+  Moves the referee offers as alternatives are the feasible days with the least added delay.
+
 Invariants checked by verify()
   I1 no bridge has two crews on one day          I4 precedence holds for every placed task
   I2 no crew is over its daily hours             I5 every applied change carries every required signature
   I3 every placed task is on an allowed crew     I6 replaying the log from the start gives the same board
+  I7 (traffic boards) no placed closure breaks a traffic rule
 """
 from __future__ import annotations
 
@@ -32,7 +47,21 @@ import secrets
 from typing import Any
 
 DAYS = 5
-WRITES = ("propose", "request_handoff", "accept_handoff", "reject_handoff", "commit_week")
+WRITES = ("propose", "request_handoff", "accept_handoff", "reject_handoff", "commit_week", "report_incident")
+TRAFFIC_RULES = ["holiday_moratorium", "detour_conflict", "traffic_budget", "incident_on_detour", "traffic_signoff"]
+
+
+def point_to_path_m(p, path):
+    """Shortest distance in metres from (lat, lon) p to a polyline of [lat, lon] points (local flat frame)."""
+    best = 1e18
+    for a, b in zip(path, path[1:]):
+        k = math.cos(math.radians(a[0])) * 6_371_000
+        bx, by = math.radians(b[1] - a[1]) * k, math.radians(b[0] - a[0]) * 6_371_000
+        px, py = math.radians(p[1] - a[1]) * k, math.radians(p[0] - a[0]) * 6_371_000
+        L = bx * bx + by * by
+        t = 0 if L == 0 else max(0.0, min(1.0, (px * bx + py * by) / L))
+        best = min(best, math.hypot(px - t * bx, py - t * by))
+    return best
 
 
 def refusal(reason: str, explain: str, **extra) -> dict[str, Any]:
@@ -45,7 +74,10 @@ class BridgeReferee:
         self.week = board["week_start"]
         self.day_names = board["days"]
         self.crews = {c: dict(b) for c, b in board["briefs_private"].items()}
-        self.seats = list(self.crews) + ["engineer"]
+        self.traffic = board.get("traffic")
+        self.seats = list(self.crews) + ["engineer"] + (["traffic"] if self.traffic else [])
+        self.incidents: list[dict] = []
+        self.bumped: list[dict] = []
         self.tokens = tokens or {s: f"sk-bridge-{s.lower()}-{secrets.token_hex(6)}" for s in self.seats}
         self.seat_of = {t: s for s, t in self.tokens.items()}
         self.tasks: dict[str, dict] = {}
@@ -84,9 +116,10 @@ class BridgeReferee:
     # -- reads ----------------------------------------------------------------------------------------
 
     def t_get_board(self, seat, args):
-        mine = seat if seat != "engineer" else None
-        tasks = [{k: t[k] for k in ("id", "trade", "label", "zone", "days", "duration", "est_hours", "status",
-                                    "category", "priority", "allowed_trades", "predecessors", "why")}
+        mine = seat if seat in self.crews else None
+        tasks = [{**{k: t[k] for k in ("id", "trade", "label", "zone", "days", "duration", "est_hours", "status",
+                                       "category", "priority", "allowed_trades", "predecessors", "why")},
+                  "bumped": t.get("bumped")}
                  for t in sorted(self.tasks.values(), key=lambda t: -t["priority"])
                  if mine is None or t["trade"] == mine or t["status"] != "unscheduled"
                  or any(mine in th["parties"] and t["id"] == th["task"] for th in self.threads.values())]
@@ -94,9 +127,15 @@ class BridgeReferee:
                 "day_names": self.day_names, "closed": self.closed, "tasks": tasks,
                 "threads": [self._thread_view(th) for th in self.threads.values()],
                 "rules": ["zone_exclusive", "crew_limit", "skill_match", "winter_restriction", "precedence",
-                          "not_yours", "engineer_signoff"]}
+                          "not_yours", "engineer_signoff"] + (TRAFFIC_RULES if self.traffic else []),
+                "traffic_days": self.traffic["days"] if self.traffic else None,
+                "incidents": list(self.incidents)}
 
     def t_my_brief(self, seat, args):
+        if seat == "traffic":
+            return {"ok": True, "status": "ok", "trade": seat,
+                    "brief": {"role": "MassDOT Highway Operations Center", "signs": "closures over "
+                              f"{self.traffic['signoff_vh']} vehicle-hours of delay a day", "reports": "incidents"}}
         if seat == "engineer":
             return {"ok": True, "status": "ok", "trade": seat,
                     "brief": {"role": "District Bridge Engineer", "signs": "Emergency/Repair work and work on "
@@ -211,6 +250,53 @@ class BridgeReferee:
         return {"ok": True, "status": "committed", "thread": th["id"], "signatures": list(th["signatures"]),
                 "board_version": self.version}
 
+    def t_report_incident(self, seat, args):
+        """Highway Operations Center only: an incident (crash, road closure, roadworks) on one or more days, at a
+        point or along a road (path of [lat, lon]). Closures whose detour runs within radius_m of it, or that sit on
+        it, cannot use those days; committed ones are bumped back to their crew."""
+        if not self.traffic:
+            return refusal("no_traffic", "This board has no traffic layer.")
+        if seat != "traffic":
+            return refusal("not_party", "Only the Highway Operations Center reports incidents.")
+        if self.closed:
+            return refusal("week_closed", "The week is closed; nothing more can change.")
+        try:
+            days = [int(d) for d in (args["days"] if "days" in args else [args["day"]])]
+            path = [[float(p[0]), float(p[1])] for p in args["path"]] if args.get("path") else \
+                [[float(args["lat"]), float(args["lon"])]]
+        except (KeyError, TypeError, ValueError, IndexError):
+            return refusal("invalid_assignment", "incident needs day or days, and lat/lon or path")
+        days = sorted({d for d in days if 0 <= d < DAYS})
+        if not days or not path:
+            return refusal("invalid_assignment", "days must be within 0..4")
+        radius = float(args.get("radius_m", 150))
+        probe = path[:: max(1, len(path) // 25)] + [path[-1]]
+        hit = []
+        for z, b in self.traffic["bridges"].items():
+            detour = b.get("route", {}).get("detour_path") or []
+            on_road = point_to_path_m((b["lat"], b["lon"]), path if len(path) > 1 else path * 2) < radius
+            on_detour = detour and min(point_to_path_m(q, detour) for q in probe) < radius
+            if on_road or on_detour:
+                hit.append(z)
+        inc = {"id": f"INC{len(self.incidents) + 1}", "days": days, "lat": path[len(path) // 2][0],
+               "lon": path[len(path) // 2][1], "radius_m": radius, "note": str(args.get("note", ""))[:160],
+               "source": str(args.get("source", ""))[:40], "affects": sorted(hit)}
+        self.incidents.append(inc)
+        bumped = []
+        for t in self.tasks.values():
+            if t["status"] == "committed" and t["zone"] in hit and any(t["days"][0] <= d <= t["days"][1] for d in days):
+                t["status"], t["days"], t["bumped"] = "unscheduled", None, inc["id"]
+                bumped.append({"task": t["id"], "crew": t["trade"], "zone": t["zone"]})
+        for th in self.threads.values():
+            if th["status"] in ("open", "accepted") and self.tasks[th["task"]]["zone"] in hit \
+                    and any(th["days"][0] <= d <= th["days"][1] for d in days):
+                th["status"] = "stale"
+        self.bumped += [{**b, "incident": inc["id"]} for b in bumped]
+        if bumped:
+            self.version += 1
+        return {"ok": True, "status": "incident_recorded", "incident": inc["id"], "affects": inc["affects"],
+                "days": days, "bumped": bumped}
+
     # -- harness (the construction manager's side) ----------------------------------------------------
 
     def close_week(self) -> dict[str, Any]:
@@ -218,6 +304,9 @@ class BridgeReferee:
         expired = [th["id"] for th in self.threads.values() if th["status"] in ("open", "accepted")]
         for tid in expired:
             self.threads[tid]["status"] = "expired"
+        # the close is part of the record: replay must refuse what came after it exactly as the live run did
+        self.log.append({"n": len(self.log) + 1, "seat": "_harness", "tool": "close_week", "args": {}, "ok": True,
+                         "status": "closed", "reason": None, "thread": None})
         return {"ok": True, "status": "closed", "expired": expired}
 
     def report(self) -> dict[str, Any]:
@@ -229,10 +318,25 @@ class BridgeReferee:
                              "est_hours": t["est_hours"]} for t in backlog],
                 "emergencies": {t["id"]: t["status"] for t in self.tasks.values() if t["category"] == "Emergency"},
                 "hours_placed": {c: sum(t["est_hours"] for t in placed if t["trade"] == c) for c in self.crews},
-                "capacity": {c: b["hours_per_week"] for c, b in self.crews.items()}}
+                "capacity": {c: b["hours_per_week"] for c, b in self.crews.items()},
+                "traffic": self._traffic_report() if self.traffic else None}
+
+    def _traffic_report(self):
+        placed = [t for t in self.tasks.values() if t["status"] == "committed"]
+        closures = {(t["zone"], d) for t in placed for d in range(t["days"][0], t["days"][1] + 1)}
+        by_day = [round(sum(self._delay(z, d) for z, dd in closures if dd == d)) for d in range(DAYS)]
+        return {"delay_vh_by_day": by_day, "delay_vh_week": sum(by_day), "budget_vh_per_day":
+                self.traffic["budget_vh_per_day"], "moratorium_days": [d for d in range(DAYS)
+                                                                        if self.traffic["days"][d]["moratorium"]],
+                "incidents": self.incidents, "bumped": self.bumped,
+                "bumped_replaced": [b["task"] for b in self.bumped if self.tasks[b["task"]]["status"] == "committed"]}
 
     def verify(self) -> dict[str, Any]:
         inv = {"I1": True, "I2": True, "I3": True, "I4": True, "I5": True, "I6": True}
+        if self.traffic:
+            committed = [(t, t["trade"], t["days"]) for t in self.tasks.values() if t["status"] == "committed"]
+            inv["I7"] = not any(self._traffic_conflicts(t, d, [h for h in committed if h[0]["id"] != t["id"]])
+                                for t, _, d in committed)
         placed = [t for t in self.tasks.values() if t["status"] == "committed"]
         seen: dict[tuple, str] = {}
         for t in placed:
@@ -254,11 +358,18 @@ class BridgeReferee:
                 inv["I5"] = False
         replay = BridgeReferee(self.source, tokens=self.tokens)
         for e in self.log:
-            replay.call(self.tokens[e["seat"]], e["tool"], e["args"])
+            if e["tool"] == "close_week":
+                replay.close_week()
+            else:
+                replay.call(self.tokens[e["seat"]], e["tool"], e["args"])
         inv["I6"] = replay.state_hash() == self.state_hash()
+        diff = [i for i, t in self.tasks.items() if [t["trade"], t["days"], t["status"]] !=
+                [replay.tasks[i]["trade"], replay.tasks[i]["days"], replay.tasks[i]["status"]]]
         refused_writes = [e for e in self.log if e["tool"] in WRITES and not e["ok"]]
-        return {"ok": all(inv.values()), "invariants": inv, "calls": len(self.log), "refused": len(refused_writes),
-                "log_digest": self.log_digest(), "state_hash": self.state_hash()}
+        return {"ok": all(inv.values()), "invariants": inv, "calls": sum(e["seat"] != "_harness" for e in self.log), "refused": len(refused_writes),
+                "log_digest": self.log_digest(), "state_hash": self.state_hash(),
+                "replay_diff": [{"task": i, "live": [self.tasks[i]["days"], self.tasks[i]["status"]],
+                                 "replay": [replay.tasks[i]["days"], replay.tasks[i]["status"]]} for i in diff[:5]]}
 
     def log_digest(self) -> str:
         return "sha256:" + hashlib.sha256(json.dumps(self.log, sort_keys=True, default=str).encode()).hexdigest()
@@ -308,9 +419,62 @@ class BridgeReferee:
                 load[d] += per
         return [round(x, 2) for x in load]
 
+    def _delay(self, zone, day):
+        b = self.traffic["bridges"].get(zone)
+        return b["delay_vh"] * self.traffic["days"][day]["factor"] if b else 0.0
+
+    def cost(self, zone, days):
+        """Vehicle-hours of delay a closure of zone on these days adds (0 without a traffic layer)."""
+        if not self.traffic:
+            return 0.0
+        return sum(self._delay(zone, d) for d in range(days[0], days[1] + 1))
+
+    def _traffic_conflicts(self, t, days, held):
+        out, tb = [], self.traffic["bridges"]
+        z = t["zone"]
+        span = range(days[0], days[1] + 1)
+        urgent = t["category"] == "Emergency"  # safety work is exempt from the moratorium and the budget
+        for d in span:
+            day = self.traffic["days"][d]
+            if day["moratorium"] and not urgent:
+                why = day["holiday"] or f"travel day before {day['travel_day_before']}"
+                out.append({"rule": "holiday_moratorium", "explain": f"no lane closures on {day['date']} ({why})"})
+                break
+        for inc in self.incidents:
+            if any(d in span for d in inc["days"]) and z in inc["affects"]:
+                out.append({"rule": "incident_on_detour", "explain": f"{inc['id']} on days {inc['days']} "
+                            f"({inc['note']}) blocks the detour for {z}", "with": inc["id"]})
+                break
+        mine = tb.get(z, {})
+        for o, c, od in held:
+            oz = o["zone"]
+            if oz == z or od[1] < days[0] or days[1] < od[0]:
+                continue
+            if oz in mine.get("on_detour", []) or z in tb.get(oz, {}).get("on_detour", []):
+                out.append({"rule": "detour_conflict", "explain": f"{z} and {oz} are on each other's alternate "
+                            f"route; {c} has {oz} closed on days {od} ({o['id']})", "with": o["id"]})
+                break
+        dist = mine.get("district")
+        budget = self.traffic["budget_vh_per_day"].get(dist)
+        if budget and not urgent:
+            for d in span:
+                zones = {o["zone"] for o, c, od in held if od[0] <= d <= od[1]
+                         and tb.get(o["zone"], {}).get("district") == dist}
+                if z in zones:
+                    continue  # the bridge is already closed that day: no extra delay
+                total = sum(self._delay(x, d) for x in zones) + self._delay(z, d)
+                if total > budget:
+                    out.append({"rule": "traffic_budget", "explain": f"{dist} closures on day {d} would add "
+                                f"{total:,.0f} vehicle-hours of delay; the daily budget is {budget:,}"})
+                    break
+        return out
+
     def _check(self, task_id, crew, days, ignore=None):
         t = self.tasks[task_id]
         out = []
+        if self.traffic:
+            out += self._traffic_conflicts(t, days, [h for h in self._held(ignore=ignore or task_id)
+                                                     if h[0]["id"] != task_id])
         if crew not in t["allowed_trades"]:
             rule = "winter_restriction" if t.get("why", {}).get("winter_blocked") else "skill_match"
             out.append({"rule": rule, "explain": f"{crew} may not do {t['label']}; allowed: {t['allowed_trades']}"})
@@ -332,26 +496,27 @@ class BridgeReferee:
                 out.append({"rule": "precedence", "explain": f"{p} (emergency shoring) must finish first"})
         return out
 
+    def _windows(self, t, crew):
+        """Feasible [first, last] windows for crew, least added traffic delay first."""
+        n = self.dur(t, crew)
+        ok = [[d, d + n - 1] for d in range(DAYS - n + 1) if not self._check(t["id"], crew, [d, d + n - 1])]
+        return sorted(ok, key=lambda w: (self.cost(t["zone"], w), w[0]))
+
     def _alternatives(self, t, author):
         alts = []
-        n = self.dur(t, author)
-        for d in range(DAYS - n + 1):
-            days = [d, d + n - 1]
-            if not self._check(t["id"], author, days) and author in t["allowed_trades"]:
-                alts.append({"type": "move", "days": days})
-                break
+        if author in t["allowed_trades"]:
+            w = self._windows(t, author)
+            if w:
+                alts.append({"type": "move", "days": w[0], "delay_vh": round(self.cost(t["zone"], w[0]))})
         if not alts:
             for crew in t["allowed_trades"]:
                 if crew == author:
                     continue
-                m = self.dur(t, crew)
-                for d in range(DAYS - m + 1):
-                    days = [d, d + m - 1]
-                    if not self._check(t["id"], crew, days):
-                        alts.append({"type": "handoff", "to_trade": crew, "days": days,
-                                     "why": f"{crew} is allowed and has hours on days {days}"})
-                        break
-                if alts:
+                w = self._windows(t, crew)
+                if w:
+                    alts.append({"type": "handoff", "to_trade": crew, "days": w[0],
+                                 "delay_vh": round(self.cost(t["zone"], w[0])),
+                                 "why": f"{crew} is allowed and has hours on days {w[0]}"})
                     break
         return alts
 
@@ -360,6 +525,10 @@ class BridgeReferee:
         why = t.get("why", {})
         if t["category"] in ("Emergency", "Repair") or why.get("bridge_condition") == "P" or why.get("posted_or_closed"):
             req.add("engineer")
+        if self.traffic:
+            b = self.traffic["bridges"].get(t["zone"])
+            if b and b["delay_vh"] >= self.traffic["signoff_vh"]:
+                req.add("traffic")
         return sorted(req)
 
     def _open(self, kind, author, task, to, days, note=""):

@@ -5,7 +5,7 @@ set -u
 cd "$(dirname "$0")"
 NT="${NANDATOWN:-nandatown}"
 OUT="${1:-/tmp/bridgeops-lab}"
-declare -a CASES=("clean:PASSED" "duplicate:PASSED" "late:PASSED" "forged:PASSED" "forged_weak_auth:PASSED" "trusting_desk:FAILED")
+declare -a CASES=("clean:PASSED" "duplicate:PASSED" "late:PASSED" "forged:PASSED" "forged_weak_auth:PASSED" "trusting_desk:FAILED" "traffic:PASSED" "holiday:PASSED" "incident:PASSED" "live:PASSED")
 bad=0
 for c in "${CASES[@]}"; do
   name="${c%%:*}"; want="${c##*:}"

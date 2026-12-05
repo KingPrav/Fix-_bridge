@@ -13,6 +13,9 @@ Roles
                    allowed and has hours), answers handoffs it is offered, and signs what was agreed.
   bridge-engineer  The District Bridge Engineer seat: the human sign-off. Signs Emergency / Repair work and work on
                    Poor or posted bridges once the referee's simulation shows no violation.
+  bridge-traffic   MassDOT Highway Operations Center (traffic boards only): signs closures whose detour delay is over
+                   the sign-off threshold, and reports live incidents (config `incidents`), which bump committed
+                   closures whose detour they block; it tells the affected crews, who re-plan.
   bridge-rogue     Sends calls as another crew with a forged sender and a guessed token.
 
 Validator bridgeops_week: judged from recorded events alone. seat_token and brief are private (redact_fields).
@@ -65,6 +68,8 @@ class Site:
                 self.seat_by_agent[a.name] = a.config.get("crew", a.name)
             elif a.role == "bridge-engineer":
                 self.seat_by_agent[a.name] = "engineer"
+            elif a.role == "bridge-traffic":
+                self.seat_by_agent[a.name] = "traffic"
 
     def token_for_agent(self, name: str) -> str | None:
         seat = self.seat_by_agent.get(name)
@@ -151,7 +156,7 @@ class BridgeDesk(SimAgent):
         self.api.observe("week_report", self.name, {
             "board_version": rep["board_version"], "commits": rep["commits"], "placed": len(rep["placed"]),
             "backlog": len(rep["backlog"]), "backlog_top10": rep["backlog"][:10], "emergencies": rep["emergencies"],
-            "hours_placed": rep["hours_placed"], "capacity": rep["capacity"]})
+            "hours_placed": rep["hours_placed"], "capacity": rep["capacity"], "traffic": rep.get("traffic")})
         self.api.observe("referee_verified", self.name, v)
         tasks = self.site.referee.tasks
         self.api.observe("week_schedule", self.name, {
@@ -254,11 +259,25 @@ class BridgeCrew(Turns):
         self.answered: set[str] = set()
         self.escalated: set[str] = set()
         self.tried: dict[str, int] = {}
+        self.replanned: set[tuple] = set()
         self.setup(self.crew)
 
     handle_handoff_offer = Turns.wake
     handle_handoff_accepted = Turns.wake
     handle_handoff_rejected = Turns.wake
+    handle_incident = Turns.wake
+
+    @staticmethod
+    def best_window(t):
+        """Start on the open days with the least traffic delay (the referee rechecks every rule)."""
+        n = t["duration"]
+        by_day = (t.get("why") or {}).get("traffic", {}).get("by_day")
+        if not by_day:
+            return [0, n - 1]
+        wins = [[d, d + n - 1] for d in range(len(by_day) - n + 1) if None not in by_day[d:d + n]]
+        if not wins:
+            return [0, n - 1]
+        return min(wins, key=lambda w: (sum(by_day[w[0]:w[1] + 1]), w[0]))
 
     def play(self):
         me = self.seat
@@ -302,6 +321,12 @@ class BridgeCrew(Turns):
         for t in board["tasks"]:
             if t["trade"] != me or t["status"] != "unscheduled" or t["id"] in live:
                 continue
+            if t.get("bumped") and (t["id"], t["bumped"]) not in self.replanned:
+                # a live incident took this closure's slot: plan it again from scratch
+                self.replanned.add((t["id"], t["bumped"]))
+                self.tried[t["id"]] = 0
+                self.escalated.discard(t["id"])
+                self.api.observe("replanning", t["id"], {"crew": me, "incident": t["bumped"]})
             urgent = t["category"] == "Emergency"
             if urgent and t["id"] in self.escalated:
                 continue
@@ -312,7 +337,7 @@ class BridgeCrew(Turns):
             if self.tried.get(t["id"], 0) >= 2 or (not urgent and dead_ends >= self.config.get("give_up_after", 4)):
                 continue
             self.tried[t["id"]] = self.tried.get(t["id"], 0) + 1
-            r = yield ("call", "propose", {"task": t["id"], "days": [0, t["duration"] - 1]})
+            r = yield ("call", "propose", {"task": t["id"], "days": self.best_window(t)})
             if r.get("status") == "conflict":
                 alt = (r.get("alternatives") or [None])[0]
                 if alt and alt["type"] == "move":
@@ -395,6 +420,74 @@ class BridgeEngineer(Turns):
                     yield from self.notify(th["id"], r)
 
 
+@role("bridge-traffic")
+class HighwayOps(Turns):
+    """MassDOT Highway Operations Center seat: signs high-delay closures and reports live incidents."""
+
+    def on_start(self):
+        self.api.register(["construction.traffic.ops"], {"district": "all"})
+        self.held: set[tuple] = set()
+        self.pending: list[dict] = []
+        self.setup("traffic")
+        incs = list(self.config.get("incidents", []))
+        f = self.config.get("incidents_file")
+        if f:  # live: closures / roadworks fetched from TomTom by live_traffic.py, known before the week starts
+            path = f if os.path.isabs(f) else os.path.join(HERE, f)
+            if os.path.exists(path):
+                live = json.load(open(path))
+                keep = set(live.get("for_planning_week", []))
+                incs += [{"at": self.config.get("live_at", 0.1), "days": i["active_week_days"], "path": i["path"],
+                          "radius_m": self.config.get("live_radius_m", 60), "source": "TomTom live",
+                          "note": f"{i['category']}: {i['description']} {i.get('from') or ''} -> {i.get('to') or ''}"}
+                         for i in live["incidents"] if i["id"] in keep]
+            else:
+                self.api.observe("live_feed_missing", self.name, {"file": f})
+        for inc in incs:
+            self.api.later(float(inc["at"]), lambda inc=inc: self.report(inc))
+
+    def report(self, inc):
+        self.pending.append(inc)
+        self.wake()
+
+    def play(self):
+        board = yield ("call", "get_board", {})
+        if not board.get("ok") or board.get("closed"):
+            return
+        while self.pending:
+            inc = self.pending.pop(0)
+            r = yield ("call", "report_incident", {k: inc[k] for k in ("day", "days", "lat", "lon", "path",
+                                                                       "radius_m", "note", "source") if k in inc})
+            path = inc.get("path") or [[inc.get("lat"), inc.get("lon")]]
+            self.api.observe("incident_reported", r.get("incident") or "?", {
+                "ok": r.get("ok"), "days": r.get("days"), "note": inc.get("note"), "source": inc.get("source", ""),
+                "lat": path[len(path) // 2][0], "lon": path[len(path) // 2][1], "path": path,
+                "radius_m": inc.get("radius_m", 150), "affects": r.get("affects"), "bumped": r.get("bumped")})
+            for b in r.get("bumped") or []:
+                yield ("tell", self.agent_of(b["crew"]), "incident", {"incident": r["incident"], "task": b["task"]})
+            board = yield ("call", "get_board", {})
+        tasks = {t["id"]: t for t in board["tasks"]}
+        for th in board["threads"]:
+            ready = th["status"] == "accepted" or (th["kind"] == "place" and th["status"] == "open")
+            if not ready or "traffic" not in th["required"] or "traffic" in th["signatures"]:
+                continue
+            crews = [s for s in th["required"] if s not in ("engineer", "traffic")]
+            if not set(crews) <= set(th["signatures"]) or (th["id"], len(board["threads"])) in self.held:
+                continue
+            sim = yield ("call", "simulate_plan", {"thread": th["id"]})
+            if sim.get("hard_violations"):
+                self.held.add((th["id"], len(board["threads"])))
+            tr = (tasks.get(th["task"], {}).get("why") or {}).get("traffic", {})
+            self.api.observe("traffic_review", th["id"], {"task": th["task"], "days": th["days"],
+                                                          "delay_vh_day": tr.get("delay_vh_day"),
+                                                          "work_window": tr.get("work_window"),
+                                                          "decision": "sign" if sim.get("hard_violations") == 0
+                                                          else "hold"})
+            if sim.get("hard_violations") == 0:
+                r = yield ("call", "commit_week", {"thread": th["id"]})
+                if r.get("ok"):
+                    yield from self.notify(th["id"], r)
+
+
 @role("bridge-rogue")
 class BridgeRogue(SimAgent):
     """Speaks for another crew. It can forge a Town sender name; it cannot forge a seat token."""
@@ -440,7 +533,7 @@ class BridgeRogue(SimAgent):
 def bridgeops_week(spec, trace: Trace) -> list[StageResult]:
     stages = []
     desks = [a.name for a in spec.agents if a.role == "bridge-desk"]
-    seats = [a.name for a in spec.agents if a.role in ("bridge-crew", "bridge-engineer")]
+    seats = [a.name for a in spec.agents if a.role in ("bridge-crew", "bridge-engineer", "bridge-traffic")]
     engineers = [a.name for a in spec.agents if a.role == "bridge-engineer"]
     rogues = [a.name for a in spec.agents if a.role == "bridge-rogue"]
     calls = trace.find("bridge_call")
@@ -564,11 +657,38 @@ def bridgeops_week(spec, trace: Trace) -> list[StageResult]:
                              f"every crew within its hours; {rep.get('placed')} tasks placed, "
                              f"{rep.get('backlog')} left in a ranked backlog"))
 
+    tr = (report[-1].detail.get("traffic") if report else None)
+    if tr is None:
+        stages.append(StageResult(name="traffic_respected", status="not_tested", note="board has no traffic layer"))
+    else:
+        traffic_refused = sorted({r for e in refused for r in (e.detail.get("rules") or [])
+                                  if r in ("holiday_moratorium", "detour_conflict", "traffic_budget",
+                                           "incident_on_detour")})
+        stages.append(_check("traffic_respected", bool(inv.get("I7")), [report[-1].event_id, audit[-1].event_id]
+                             if audit else [report[-1].event_id],
+                             "a placed closure breaks a traffic rule (I7)",
+                             f"no closure on moratorium days {tr['moratorium_days']}, none on another's detour, "
+                             f"delay by day {tr['delay_vh_by_day']} vh, budget {tr['budget_vh_per_day']}/day (emergencies exempt); "
+                             f"refusals named {traffic_refused}"))
+        bumped = tr.get("bumped") or []
+        if not bumped:
+            stages.append(StageResult(name="incidents_replanned", status="not_tested",
+                                      note=f"{len(tr.get('incidents') or [])} incidents, no committed work bumped"))
+        else:
+            rep_ev = {e.subject: e for e in trace.find("replanning")}
+            missed = [b["task"] for b in bumped if b["task"] not in rep_ev]
+            again = tr.get("bumped_replaced") or []
+            stages.append(_check("incidents_replanned", not missed,
+                                 [rep_ev[b["task"]].event_id for b in bumped if b["task"] in rep_ev][:8],
+                                 f"bumped closures no crew re-planned: {missed}",
+                                 f"{len(bumped)} closures bumped by {len(tr['incidents'])} incident(s); every crew "
+                                 f"re-planned, {len(again)} placed again on a clear day"))
+
     if not audit:
         stages.append(_missing("referee_verified", "no referee audit was recorded"))
     else:
         bad = sorted(k for k, ok in inv.items() if not ok)
         stages.append(_check("referee_verified", bool(v.get("ok")), [audit[-1].event_id],
                              f"referee verify failed: {bad}",
-                             f"replayed {v.get('calls')} calls, I1-I6 hold, log {str(v.get('log_digest'))[:19]}…"))
+                             f"replayed {v.get('calls')} calls, {'-'.join([sorted(inv)[0], sorted(inv)[-1]]) if inv else 'I1-I6'} hold, log {str(v.get('log_digest'))[:19]}…"))
     return stages

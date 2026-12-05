@@ -11,7 +11,11 @@ SimOps concept      -> bridges data
   priority          -> category + bridge condition + posting + traffic (DERIVED_bridges.csv)
   new rule          -> winter_restriction: no deck concrete / joint work Dec 1 - Mar 31 for in-house crews
 
+  traffic (optional) -> --traffic traffic.json (traffic.py): holiday moratorium days, per-bridge detour and delay,
+                        district delay budgets and the sign-off threshold for the Highway Operations Center seat
+
 Usage:  python build_board.py <grokathon data/bridges dir> [--week-start 2026-12-07] [--out board.json]
+                              [--deficiencies deficiencies.json] [--traffic traffic.json]
 """
 from __future__ import annotations
 
@@ -120,6 +124,43 @@ def inspection_tasks(data, bridges, crew_rows, start, winter):
     return tasks, flags, deferred
 
 
+def traffic_section(tr, board, tasks, budget_closures):
+    import statistics
+
+    from traffic import calendar, closure_delay
+    days = calendar(board["week_start"])
+    keep = ("lat", "lon", "adt", "lanes", "truck_pct", "district", "carries", "over", "extra_km", "extra_src",
+            "nbi_detour_km", "delay_vh", "work_window", "on_detour", "diverted_share")
+    bridges = {}
+    for z in board["zones"]:
+        b = tr["bridges"].get(z)
+        if b is None:
+            continue
+        r = b.get("route", {})
+        b = {**b}
+        b["delay_vh"], b["work_window"], b["diverted_share"] = closure_delay(b["adt"], b["lanes"], b["extra_km"])
+        bridges[z] = {**{k: b[k] for k in keep},
+                      "route": {k: r[k] for k in ("direct_km", "direct_min", "detour_km", "detour_min", "extra_min",
+                                                  "direct_path", "detour_path") if k in r}}
+    budget = {}
+    for dist in ("D6", "D1"):
+        vals = [b["delay_vh"] for b in bridges.values() if b["district"] == dist]
+        if vals:  # k typical closures a day, and never less than the single biggest closure
+            budget[dist] = int(round(max(budget_closures * statistics.median(vals), max(vals) * 1.1), -1))
+    vals = sorted(b["delay_vh"] for b in bridges.values())
+    signoff = vals[int(0.9 * (len(vals) - 1))] if vals else 10 ** 9
+    for t in tasks:
+        b = bridges.get(t["allowed_zones"][0])
+        if b:
+            t["why"]["traffic"] = {
+                "delay_vh_day": b["delay_vh"], "extra_km": b["extra_km"], "detour_from": b["extra_src"],
+                "extra_min": b["route"].get("extra_min"), "work_window": b["work_window"],
+                "by_day": [None if d["moratorium"] and t["category"] != "Emergency"
+                           else round(b["delay_vh"] * d["factor"]) for d in days]}
+    return {"days": days, "bridges": bridges, "budget_vh_per_day": budget, "signoff_vh": signoff,
+            "speed_kmh": 40, "source": "NBI 2025 ADT/lanes/detour; OSRM (OpenStreetMap) routes; US+MA holidays"}
+
+
 def in_winter(day: pd.Timestamp) -> bool:
     return day.month in (12, 1, 2, 3)
 
@@ -130,6 +171,9 @@ def main() -> None:
     ap.add_argument("--week-start", default="2026-12-07")
     ap.add_argument("--out", default="board.json")
     ap.add_argument("--deficiencies", help="deficiencies.json from extract_reports.py: adds inspection findings as tasks")
+    ap.add_argument("--traffic", help="traffic.json from traffic.py: adds holidays, detours and traffic rules")
+    ap.add_argument("--budget-closures", type=float, default=6.0,
+                    help="district daily delay budget = this many typical (median) closures' delay")
     a = ap.parse_args()
     d = Path(a.data)
 
@@ -212,6 +256,8 @@ def main() -> None:
         "review_flags": flags,
         "deferred_findings": deferred,
     }
+    if a.traffic:
+        board["traffic"] = traffic_section(json.loads(Path(a.traffic).read_text()), board, tasks, a.budget_closures)
     Path(a.out).write_text(json.dumps(board, indent=1))
 
     hours = pd.DataFrame(tasks).groupby("trade").est_hours.sum()
@@ -228,6 +274,12 @@ def main() -> None:
               f"{len(deferred)} deferred to the next cycle (Prioritize/Schedule)")
     if flags:
         print(f"{len(flags)} flags for engineer review, e.g.:", flags[0]["flag"])
+    if a.traffic:
+        tr = board["traffic"]
+        print("traffic days:", [(x["weekday"], x["holiday"] or x["travel_day_before"] and "travel day" or "",
+                                 x["factor"]) for x in tr["days"]])
+        print(f"traffic budget (vehicle-hours/day): {tr['budget_vh_per_day']}; Highway Ops signs closures over "
+              f"{tr['signoff_vh']:,} vh/day")
     if unknown_crews:
         print("data gap: work orders name crews missing from the calendar:", sorted(unknown_crews))
     print("wrote", a.out)

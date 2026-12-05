@@ -18,6 +18,14 @@ days = sched["days"]
 board = json.loads(Path(sys.argv[3]).read_text()) if len(sys.argv) > 3 else {}
 
 
+def detour(w):
+    t = w.get("traffic")
+    if not t:
+        return ""
+    mins = f", +{t['extra_min']} min" if t.get("extra_min") is not None else ""
+    return f" · detour +{t['extra_km']} km{mins}, {t['work_window']}"
+
+
 def source(w):
     if w.get("source") != "inspection":
         return "work order"
@@ -48,6 +56,22 @@ for e in esc:
     d = e["detail"]
     L.append(f"  - escalation `{e['subject']}` ({d['label']}), blocked by {d['blocked_by']}: engineer decision: "
              f"*{d['decision']}*")
+tr = rep.get("traffic")
+if tr:
+    L += ["", "## Traffic", "",
+          f"Detour delay added by this week's closures: {tr['delay_vh_week']:,} vehicle-hours "
+          f"(daily budget {tr['budget_vh_per_day']}; Emergency work exempt).", "",
+          "| Day | Delay (veh-h) | Note |", "|---|---|---|"]
+    tdays = board.get("traffic", {}).get("days") or [{} for _ in days]
+    for i, d in enumerate(days):
+        td = tdays[i] if i < len(tdays) else {}
+        note = td.get("holiday") or (f"travel day before {td['travel_day_before']}" if td.get("travel_day_before")
+                                     else "")
+        L.append(f"| {d} | {tr['delay_vh_by_day'][i]:,} | {('no lane closures: ' + note) if note else ''} |")
+    for inc in tr.get("incidents") or []:
+        L.append(f"\n- Incident `{inc['id']}` on {', '.join(days[d] for d in inc['days'])}: {inc['note']}. Blocks detours of "
+                 f"{', '.join(inc['affects']) or 'none'}; bumped {', '.join(b['task'] for b in tr['bumped'] if b['incident'] == inc['id']) or 'nothing'}"
+                 f"; placed again: {', '.join(tr.get('bumped_replaced') or []) or 'none'}")
 by = defaultdict(list)
 for p in sched["placed"]:
     by[p["crew"]].append(p)
@@ -57,7 +81,7 @@ for crew in sorted(by):
     for p in sorted(by[crew], key=lambda p: (p["days"][0], -p["priority"])):
         d0, d1 = days[p["days"][0]], days[p["days"][1]]
         L.append(f"| {d0[5:]}{'' if d0 == d1 else '–' + d1[5:]} | {p['bridge']} | {p['label'].split(' - ')[0]} | "
-                 f"{p['category']} | {p['priority']} | {source(p['why'])} |")
+                 f"{p['category']} | {p['priority']} | {source(p['why'])}{detour(p['why'])} |")
     L.append("")
 L += ["## Backlog (top 25 by priority)", "", "| # | Task | Job | Crew | Pri | Why | Source |",
       "|---|---|---|---|---|---|---|"]
